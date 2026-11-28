@@ -1,0 +1,96 @@
+--- a/runtime/shims/d3d12_vulkan_device.cpp
++++ b/runtime/shims/d3d12_vulkan_device.cpp
+@@ -8781,6 +8781,12 @@
+                     input = &e;
+             if (!input) continue;  // the shader does not read this element
+             attributes.push_back({input->register_index, element.InputSlot, format, offset});
++            if (graphics_.direct_menu_matrix && vs_stage.entry->name == "_VBatchVertexCxformEAlpha_bc8bd7de_Wrapped" &&
++                input->register_index == 1 && element.InputSlot == 0 &&
++                element.InputSlotClass == D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA) {
++                if (format == VK_FORMAT_R8G8B8A8_UNORM) graphics_.menu_selector_offset = offset + 2;
++                if (format == VK_FORMAT_B8G8R8A8_UNORM) graphics_.menu_selector_offset = offset;
++            }
+             const bool instance = element.InputSlotClass == D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA;
+             // Step rate 0: every instance reads element 0, which a stride of 0 gives (set at each draw).
+             if (instance && element.InstanceDataStepRate == 0) graphics_.zero_step_slots |= 1u << element.InputSlot;
+--- a/runtime/src/vulkan_replay.h
++++ b/runtime/src/vulkan_replay.h
+@@ -895,6 +895,7 @@
+     // unbound (D3D12 allows it; dynamic rendering needs the formats to agree). Bit i: colour slot i, bit 8: depth
+     // and stencil. Null when it cannot be built.
+     static constexpr std::uint32_t unbound_depth = 1u << 8;
++    std::uint32_t menu_selector_offset = UINT32_MAX;
+     static constexpr std::uint32_t rectangle_stage = 1u << 9;
+     // IA topology requiring a fourth-corner geometry stage. Zero when the PSO already contains the stage.
+     std::uint32_t rectangle_variant_topology = 0;
+@@ -4336,6 +4337,58 @@
+     open_labels = 0;
+ }
+ 
++// Scaleform stores the transform number in the normalized blue byte of COLOR1.
++// Preserve triangle order and validate the complete batch before recording any part.
++inline bool emit_menu_groups(const Draw& draw, const detail::PreparedDraw& prepared,
++                             const ReplayFunctions& vk, VkCommandBuffer cb, ShaderUserData& data) {
++    const auto& pipeline = *prepared.graphics;
++    if (!draw.indexed || draw.topology != 4 || !draw.views || !draw.count || draw.count % 3 ||
++        !vk.host_at || data.s[31] != 1447644483u) return false;
++    const auto& vb = draw.views->vertex_buffers[0];
++    const unsigned width = prepared.index_type == VK_INDEX_TYPE_UINT16 ? 2 : 4;
++    if (pipeline.menu_selector_offset >= vb.stride || vb.size < vb.stride ||
++        (std::uint64_t(draw.first) + draw.count) * width > draw.index.size) return false;
++    std::uint32_t descriptor[4]{};
++    if (!fsdraw::arena_words(data.s[8], descriptor, 4) || ((descriptor[1] >> 16) & 0x3fff) != 16 ||
++        descriptor[2] < 8 || descriptor[2] > 1024 || descriptor[2] % 4) return false;
++    const std::uint8_t *vertices{}, *indices{};
++    if (vk.host_at(vb.va, vb.size, vertices) != HostReadStatus::ok ||
++        vk.host_at(draw.index.va, draw.index.size, indices) != HostReadStatus::ok) return false;
++    struct Run { std::uint32_t first, count, group; };
++    // Owned by this draw; the manually loaded game uses the process TLS slots.
++    std::vector<Run> runs;
++    indices += std::uint64_t(draw.first) * width;
++    std::uint32_t group = 0;
++    for (std::uint32_t i = 0; i < draw.count; ++i) {
++        std::uint32_t index = 0;
++        std::memcpy(&index, indices + std::uint64_t(i) * width, width);
++        const auto vertex = std::int64_t(index) + draw.base_vertex;
++        if (vertex < 0 || std::uint64_t(vertex) >= vb.size / vb.stride) return false;
++        const auto selected = vertices[vertex * vb.stride + pipeline.menu_selector_offset];
++        if (selected >= descriptor[2] / 4 || (i % 3 && selected != group)) return false;
++        group = selected;
++        if (i % 3 == 0) {
++            if (runs.empty() || runs.back().group != group) runs.push_back({i, 0, group});
++            runs.back().count += 3;
++        }
++    }
++    const auto base = (std::uint64_t(descriptor[1] & 0xffff) << 32) | descriptor[0];
++    std::array<std::uint32_t, 4096> matrices;
++    if (!fsdraw::arena_words(base, matrices.data(), descriptor[2] * 4)) return false;
++    vk.bind_index_buffer(cb, prepared.index_buffer, prepared.index_offset, prepared.index_type);
++    data.s[31] = 1447644484u;  // this subdraw has exactly one transform
++    for (const auto& run : runs) {
++        std::memcpy(data.s + 12, matrices.data() + run.group * 16, 64);
++        vk.push_constants(cb, pipeline.layout, pipeline.push_stages, 48, 80, data.s + 12);
++        vk.draw_indexed(cb, run.count, draw.instances, draw.first + run.first, draw.base_vertex, draw.first_instance);
++    }
++    static std::atomic<unsigned> logged{0};
++    if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
++        std::fprintf(stderr, "[rt] GPU menu batch: %u indices, %zu ordered runs, %u available transforms\n",
++                     draw.count, runs.size(), descriptor[2] / 4);
++    return true;
++}
++
+ // Writes a prepared list. With a tracker, barriers start from the tracked layouts and update them.
+ // `open_labels` counts the debug labels begun and not yet ended in this command buffer: an EndEvent with none open
+ // is dropped (Vulkan requires a matching begin), and the caller ends what is still open before it ends the buffer
+@@ -5351,7 +5404,10 @@
+                 vk.bind_vertex_buffers2(command_buffer, slot, 1, &d.vertex_buffers[slot], &d.vertex_offsets[slot],
+                                         &d.vertex_sizes[slot], &d.vertex_strides[slot]);
+             }
+-            if (raster.arguments) {
++            if (!raster.arguments && graphics.menu_selector_offset != UINT32_MAX &&
++                emit_menu_groups(*draw, d, vk, command_buffer, data)) {
++                // All indexed triangles were recorded in order above.
++            } else if (raster.arguments) {
+                 indirect_stats::note(indirect_stats::Event::emitted);
+                 const auto& arg = *raster.arguments;
+                 if (draw->indexed) {

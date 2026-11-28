@@ -1,0 +1,99 @@
+diff --git a/runtime/shims/dstorage.cpp b/runtime/shims/dstorage.cpp
+index fe800fe..78cd4d5 100644
+--- a/runtime/shims/dstorage.cpp
++++ b/runtime/shims/dstorage.cpp
+@@ -1133,7 +1133,17 @@ private:
+                 return GetEnvironmentVariableA("LEONIDA_DSTORAGE_FAST_BCPACK", value, sizeof value) != 1 || value[0] != '0';
+             }();
+             const char* failure = nullptr;
+-            const auto quality = leonida::bcpack::decode(bc, data, scratch, allow_fitted, bc >= 6 ? bcpack_history() : nullptr, &failure, fast_entropy);
++            static const bool approximate = [] {
++                char value[2]{};
++                return GetEnvironmentVariableA("GTA6_APPROXIMATE_GRAPHICS_BC7", value, sizeof value) == 1 && value[0] == '1';
++            }();
++            const auto* history = bc >= 6 ? bcpack_history() : nullptr;
++            auto quality = leonida::bcpack::decode(bc, data, scratch, allow_fitted, history, &failure, fast_entropy);
++            if (quality == leonida::bcpack::Quality::failed && approximate && allow_fitted && history && e.file &&
++                (bc == 6 || bc == 7) && std::filesystem::path(e.file->path()).extension() == L".ttpf" &&
++                (std::strncmp(failure, "missing-", 8) == 0 || std::strcmp(failure, "anchor-or-pbit") == 0)) {
++                quality = leonida::bcpack::decode(bc, data, scratch, true, history, &failure, fast_entropy, true);
++            }
+             e.timing.bcpack = Timing::elapsed(begin);
+             if (quality == leonida::bcpack::Quality::failed) { e.reason = failure; return E_DSTORAGE_DECOMPRESSION_ERROR; }
+             if (quality == leonida::bcpack::Quality::fitted) {
+diff --git a/runtime/src/bcpack.cpp b/runtime/src/bcpack.cpp
+index bb46467..b6f05c1 100644
+--- a/runtime/src/bcpack.cpp
++++ b/runtime/src/bcpack.cpp
+@@ -263,7 +263,8 @@ bool bc7(const Symbols &a, const Symbols &b, const BptcState &ep,
+ // earlier uses of the slot.
+ struct Coverage {
+   array<bool, 256> missing_ep{}, missing_ix{};
+-  size_t lost{}, inconsistent{}, limit{};
++  size_t lost{}, inconsistent{}, limit{}, missing_limit{};
++  bool approximate_bc6{};
+   bool lost_endpoints{}, lost_indices{};
+   void note_missing(const BptcState &block) {
+     const bool ep = block.ep_root >= 0 && missing_ep[block.ep_root];
+@@ -374,15 +375,22 @@ bool rebuild_bptc(unsigned codec, size_t i, size_t blocks, const Symbols &a,
+   BitWriter writer{dest};
+   const bool valid = codec == 6 ? bc6(a, b, ep, ix, next, writer)
+                                 : bc7(a, b, ep, ix, next, writer);
+-  coverage.inconsistent +=
+-      codec == 6 ? writer.violations : int(writer.violations != 0);
++  if (coverage.approximate_bc6 && valid && writer.violations) {
++    // A BC6H block with zero endpoints and indices decodes to black. Keep
++    // reconstructed predictor state for later blocks in the stream.
++    fill_n(dest, 16, 0);
++    quality = Quality::fitted;
++    ++coverage.inconsistent;
++  } else {
++    coverage.inconsistent += codec == 6 ? writer.violations : int(writer.violations != 0);
++  }
+   if (i + 1 == min<size_t>(256, blocks)) {
+     for (size_t k = 0; k <= i; ++k)
+       coverage.note_missing(past[k]);
+   } else if (i >= 256)
+     coverage.note_missing(next);
+   if (!valid) return false;
+-  if (coverage.lost > coverage.limit) {
++  if (coverage.lost > coverage.missing_limit) {
+     reason = coverage.lost_endpoints && coverage.lost_indices ? "missing-endpoint-and-index" :
+              coverage.lost_endpoints ? "missing-endpoint" : "missing-index";
+     return false;
+@@ -394,7 +402,7 @@ bool rebuild_bptc(unsigned codec, size_t i, size_t blocks, const Symbols &a,
+ 
+ Quality decode(unsigned codec, std::span<const uint8_t> source,
+                std::span<uint8_t> output, bool allow_fitted,
+-               const Calibration *history, const char** failure, bool fast_entropy) {
++               const Calibration *history, const char** failure, bool fast_entropy, bool approximate_graphics) {
+   const char* reason = "bcpack-stream";
+   if (failure) *failure = reason;
+   Quality quality = Quality::confirmed;
+@@ -410,6 +418,15 @@ Quality decode(unsigned codec, std::span<const uint8_t> source,
+   coverage.limit = allow_fitted && history
+                        ? max<size_t>(2, output.size() / block_size / 1024)
+                        : 0;
++  // Allow small predictor errors in lossy graphics, while validating every stream symbol.
++  const bool approximate_bptc = approximate_graphics && codec >= 6 && allow_fitted && history;
++  if (approximate_bptc)
++    coverage.limit = max(coverage.limit, output.size() / block_size / 32);
++  coverage.approximate_bc6 = approximate_bptc && codec == 6;
++  if (coverage.approximate_bc6) coverage.limit = max(coverage.limit, output.size() / block_size / 8);
++  // Missing predictor precision affects color accuracy, not the structure of a BPTC block.
++  coverage.missing_limit = approximate_bptc
++                               ? output.size() / block_size : coverage.limit;
+   const bool valid = visit_blocks(codec, source, output.size(), [&](size_t i, const Symbols &first, const Symbols &tuple) {
+     auto *dst = output.data() + i * block_size;
+     if (codec >= 6)
+diff --git a/runtime/src/bcpack.h b/runtime/src/bcpack.h
+index 9c34a07..045af0d 100644
+--- a/runtime/src/bcpack.h
++++ b/runtime/src/bcpack.h
+@@ -29,5 +29,5 @@ static_assert(sizeof(Calibration) == 256 * (70 + 168));
+ Quality decode(unsigned codec, std::span<const std::uint8_t> source,
+                std::span<std::uint8_t> output, bool allow_fitted = false,
+                const Calibration *history = nullptr, const char** failure = nullptr,
+-               bool fast_entropy = true);
++               bool fast_entropy = true, bool approximate_graphics = false);
+ } // namespace leonida::bcpack

@@ -21,6 +21,9 @@ if defined VK_ICD_FILENAMES goto :boot
 if exist "local\software-vulkan.txt" goto :low
 goto :boot
 :hardware
+if not defined GTA6_APPROXIMATE_GRAPHICS_BC7 set "GTA6_APPROXIMATE_GRAPHICS_BC7=1"
+rem The story load exhausts the default 64 MiB of GPU-visible title windows.
+if not defined LEONIDA_TITLE_WINDOWS_MB set "LEONIDA_TITLE_WINDOWS_MB=96"
 if not defined LEONIDA_POOL_ZERO_PAGES set "LEONIDA_POOL_ZERO_PAGES=1"
 if not defined GTA6_GPU_MENU_MATRIX set "GTA6_GPU_MENU_MATRIX=1"
 if not defined LEONIDA_REFRESH_PER_FRAME set "LEONIDA_REFRESH_PER_FRAME=1"

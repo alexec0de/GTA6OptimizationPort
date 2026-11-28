@@ -32,6 +32,11 @@ def main():
     env = dict(os.environ, GTA6_EMBEDDED_INTRO="1", LEONIDA_PEEK=",".join(fields))
     marker = run / "after-player.ready"
     capture_menu = env.get("GTA6_CAPTURE_AFTER_PLAYER") == "1" and "LEONIDA_PRESENT_DUMP" not in env
+    capture_story = (env.get("GTA6_CAPTURE_STORY_LOAD") == "1" and not capture_menu
+                     and "LEONIDA_PRESENT_DUMP" not in env)
+    if capture_story:
+        marker = run / "story-load.ready"
+        env.update(LEONIDA_PRESENT_DUMP=f"{run / 'story-load-frame'},30", GTA6_MENU_FRAME_MARKER=str(marker))
     if capture_menu:
         env.setdefault("LEONIDA_TRACE_UI_TABLE", "1")
         env.update(LEONIDA_PRESENT_DUMP=f"{run / 'after-player-frame'},60", GTA6_MENU_FRAME_MARKER=str(marker))
@@ -99,25 +104,33 @@ def main():
                 except subprocess.TimeoutExpired:
                     movie.terminate()
                     movie.wait()
-    if capture_menu and game.poll() is None:
-        # Re-read the short startup log so a transition during intro teardown is also seen.
-        # State 3/13 followed PLAYER in the observed Xbox 1.0.2.1 session.
-        with log.open("rb") as reader:
-            seen_menu = False
-            pending = b""
-            while game.poll() is None:
-                lines = (pending + reader.read()).split(b"\n")
-                pending = lines.pop()
-                for line in lines:
-                    states = peek_states(line)
-                    seen_menu |= states == (3, 3)
-                    if seen_menu and states == (3, 13):
-                        marker.touch()
-                        break
-                else:
-                    time.sleep(0.25)
-                    continue
-                break
+    if (capture_menu or capture_story) and game.poll() is None:
+        # Replay the shared runtime log from startup. In the 1.0.2.1 trace,
+        # PLAYER changes the session to 13, then story loading changes it to 0.
+        try:
+            with log.open("rb") as reader:
+                seen_menu = seen_player = False
+                pending = b""
+                while game.poll() is None:
+                    lines = (pending + reader.read()).split(b"\n")
+                    pending = lines.pop()
+                    for line in lines:
+                        states = peek_states(line)
+                        if states == (3, 3):
+                            seen_menu, seen_player = True, False
+                        elif seen_menu and states == (3, 13):
+                            seen_player = True
+                            if capture_menu:
+                                break
+                        elif capture_story and seen_player and states == (3, 0):
+                            break
+                    else:
+                        time.sleep(0.25)
+                        continue
+                    marker.touch()
+                    break
+        except OSError as exc:
+            print(f"Frame capture unavailable: {exc}", file=sys.stderr, flush=True)
     status = game.wait()
     with (run / "intro.log").open("a", encoding="utf-8") as report:
         print(f"Game process exited after {time.monotonic() - started:.1f} s, status 0x{status & 0xffffffff:08X}.", file=report)

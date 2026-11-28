@@ -1,0 +1,17 @@
+--- a/runtime/shims/d3d12_xs_device.cpp
++++ b/runtime/shims/d3d12_xs_device.cpp
+@@ -5173,6 +5173,14 @@
+                          static_cast<unsigned long long>(xbox_desc->prog_a_size),
+                          static_cast<unsigned long long>(xbox_desc->prog_b_size));
+     }
++    // Slot 55 derives blend, depth and raster variants from this slot-57 base.
++    // Capture while the input semantics and the caller's program buffers are alive.
++    if (SUCCEEDED(hr) && *out) {
++        native_pipeline_detail::Stream stream;
++        native_pipeline_detail::build_stream(pc_desc, {}, stream);
++        auto record = PsoStreamRecord::capture(stream.desc());
++        if (record) attach_pso_record(static_cast<ID3D12PipelineState*>(*out), std::move(record));
++    }
+     return hr;
+ }
+ 
