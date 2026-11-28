@@ -1,0 +1,50 @@
+diff --git a/runtime/shims/gameinput.cpp b/runtime/shims/gameinput.cpp
+index 47e9aa9..efaf828 100644
+--- a/runtime/shims/gameinput.cpp
++++ b/runtime/shims/gameinput.cpp
+@@ -1658,6 +1658,7 @@ constexpr rt::gameinput::KeyBinding kKeyBindings[] = {
+     {VK_BACK, SDL_GAMEPAD_BUTTON_EAST, "Backspace"},
+     {'X', SDL_GAMEPAD_BUTTON_WEST, "X"},
+     {'Y', SDL_GAMEPAD_BUTTON_NORTH, "Y"},
++    {VK_F2, SDL_GAMEPAD_BUTTON_NORTH, "F2"},
+     {'Q', SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, "Q"},
+     {'E', SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, "E"},
+     {VK_ESCAPE, SDL_GAMEPAD_BUTTON_START, "Esc"},
+@@ -1861,7 +1862,12 @@ void update_keyboard_pad() {
+     const bool active = mode == rt::gameinput::KeyboardPadMode::Always || g_has_focus.load()();
+     if (active) {
+         const rt::gameinput::KeyDownFn key_down = g_key_down.load();
+-        for (const auto& b : kKeyBindings) down[b.sdl_button] |= key_down(b.virtual_key);
++        const auto now = GetTickCount64();
++        for (const auto& b : kKeyBindings) {
++            const bool buffered = key_down == async_key_down &&
++                rt::menu_keys::expiry[b.virtual_key].load(std::memory_order_relaxed) > now;
++            down[b.sdl_button] |= buffered || key_down(b.virtual_key);
++        }
+         lx = key_down('D') - key_down('A');  // opposite keys cancel
+         ly = key_down('S') - key_down('W');  // SDL's +Y is down
+         aim = key_down(VK_RBUTTON);
+diff --git a/runtime/shims/gameinput.h b/runtime/shims/gameinput.h
+index 79529d0..2517283 100644
+--- a/runtime/shims/gameinput.h
++++ b/runtime/shims/gameinput.h
+@@ -1,11 +1,19 @@
+ // GameInput shim on SDL3: runtime-side controls and test seams. The GameInput API itself is reached the way a title
+ // reaches it, through GameInputCreate in the shim registry (gameinput.dll / xgameruntime.dll). See docs/gameinput.md.
+ #pragma once
++#include <array>
+ #include <atomic>
+ #include <cstddef>
+ #include <cstdint>
+ #include <vector>
+ 
++namespace rt::menu_keys {
++inline std::array<std::atomic<std::uint64_t>, 256> expiry{};
++inline void clear() {
++    for (auto& value : expiry) value.store(0, std::memory_order_relaxed);
++}
++}
++
+ #include "../src/active_input.h"  // leonida::InputFamily (and std::optional) for Config::prompts and active_input()
+ 
+ namespace rt::gameinput {

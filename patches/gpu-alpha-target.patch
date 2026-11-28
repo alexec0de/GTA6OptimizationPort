@@ -1,0 +1,74 @@
+--- a/runtime/shims/d3d12_vulkan_device.cpp
++++ b/runtime/shims/d3d12_vulkan_device.cpp
+@@ -4164,6 +4164,21 @@
+         return (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) != 0;
+     }
+ 
++    VkFormat alpha_target_format() const {
++        if (info.a8_render_target) return kA8UnormFormat;
++        static const bool fallback = [] {
++            char value[2] = {};
++            return GetEnvironmentVariableA("GTA6_GPU_ALPHA_TARGET", value, sizeof(value)) == 1 && value[0] == '1';
++        }();
++        if (!fallback) return VK_FORMAT_UNDEFINED;
++        VkFormatProperties properties{};
++        format_properties(info.physical, VK_FORMAT_R8G8B8A8_UNORM, &properties);
++        constexpr auto needed = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT |
++                                VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
++                                VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
++        return (properties.optimalTilingFeatures & needed) == needed ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_UNDEFINED;
++    }
++
+     bool storage_usable(VkFormat format) const {
+         VkFormatProperties properties{};
+         format_properties(info.physical, format, &properties);
+@@ -4322,12 +4337,15 @@
+                 (desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)))
+                 return {};
+             if (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) {
+-                if (!info.a8_render_target) {
++                const VkFormat backing = alpha_target_format();
++                if (backing == VK_FORMAT_UNDEFINED) {
+                     log_once("A8_UNORM render targets need VK_FORMAT_A8_UNORM_KHR (VK_KHR_maintenance5); format",
+                              desc.Format);
+                     return {};
+                 }
+-                Format alpha{kA8UnormFormat, VK_IMAGE_ASPECT_COLOR_BIT};
++                if (backing == VK_FORMAT_R8G8B8A8_UNORM)
++                    log_once("A8 render target uses RGBA8 alpha on this GPU; format", desc.Format);
++                Format alpha{backing, VK_IMAGE_ASPECT_COLOR_BIT};
+                 alpha.a8_as_alpha = true;
+                 return alpha;
+             }
+@@ -8903,8 +8921,8 @@
+         graphics_.color_formats.assign(desc.NumRenderTargets, VK_FORMAT_UNDEFINED);
+         for (UINT i = 0; i < desc.NumRenderTargets; ++i) {
+             if (desc.RTVFormats[i] == DXGI_FORMAT_UNKNOWN) continue;
+-            graphics_.color_formats[i] = desc.RTVFormats[i] == DXGI_FORMAT_A8_UNORM && device_.info.a8_render_target
+-                                             ? kA8UnormFormat
++            graphics_.color_formats[i] = desc.RTVFormats[i] == DXGI_FORMAT_A8_UNORM
++                                             ? device_.alpha_target_format()
+                                          : desc.RTVFormats[i] == DXGI_FORMAT_R9G9B9E5_SHAREDEXP &&
+                                                    device_.r9g9b9e5_target_stand_in
+                                              ? VK_FORMAT_B10G11R11_UFLOAT_PACK32  // what such a target is made of
+@@ -10647,7 +10665,10 @@
+     const VkFormat channels_format = rgb96 ? rgb96_named_format(view_format) : other_order ? named : view_format;
+     g::Swizzle channels = g::format_swizzle(channels_format);
+     if (stencil) channels = {g::select_zero, g::select_x, g::select_zero, g::select_one};
+-    else if (desc.Format == DXGI_FORMAT_A8_UNORM) channels = {g::select_zero, g::select_zero, g::select_zero, g::select_x};
++    else if (desc.Format == DXGI_FORMAT_A8_UNORM) {
++        const auto alpha = resource_format == VK_FORMAT_R8G8B8A8_UNORM ? g::select_w : g::select_x;
++        channels = {g::select_zero, g::select_zero, g::select_zero, alpha};
++    }
+     else if (alpha_unused(view.format != DXGI_FORMAT_UNKNOWN ? view.format : desc.Format)) channels[3] = g::select_one;
+     for (UINT i = 0; i < 4; ++i) {
+         const UINT from = D3D12_DECODE_SHADER_4_COMPONENT_MAPPING(i, view.mapping);
+@@ -16027,7 +16048,7 @@
+                         limits.maxMipLevels > 1)
+                         fs->Support1 |= D3D12_FORMAT_SUPPORT1_MIP;
+                     // Render targets are stored as VK_FORMAT_A8_UNORM_KHR, which the device checked can blend.
+-                    if (state_.info.a8_render_target)
++                    if (state_.alpha_target_format() != VK_FORMAT_UNDEFINED)
+                         fs->Support1 |= D3D12_FORMAT_SUPPORT1_RENDER_TARGET | D3D12_FORMAT_SUPPORT1_BLENDABLE;
+                 }
+                 return d3d12_trace::result(method, S_OK);

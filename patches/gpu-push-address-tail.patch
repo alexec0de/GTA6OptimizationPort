@@ -1,0 +1,276 @@
+--- /dev/null
++++ b/runtime/src/spirv_fixed_tail.h
+@@ -0,0 +1,82 @@
++#pragma once
++#include <array>
++#include <cstdint>
++#include <unordered_map>
++#include <vector>
++
++namespace leonida {
++// Translated modules load the two per-pipeline addresses through constant member
++// indices. Keep all 32 dynamic user registers; replace only those four scalar loads.
++inline bool specialize_address_tail(std::vector<uint32_t>& words, uint64_t heap, uint64_t code) {
++    if (words.size() < 5 || words[0] != 0x07230203u) return false;
++    std::unordered_map<uint32_t, uint32_t> constants, pointees;
++    uint32_t variable = 0, block = 0, scalar = 0;
++    for (size_t i = 5; i < words.size();) {
++        const auto* w = &words[i];
++        unsigned n = w[0] >> 16, op = w[0] & 65535;
++        if (!n || n > words.size() - i) return false;
++        if (op == 43 && n == 4) constants[w[2]] = w[3]; // OpConstant
++        if (op == 32 && n == 4 && w[2] == 9) pointees[w[1]] = w[3];
++        if (op == 59 && n >= 4 && w[3] == 9) {
++            if (variable || !pointees.count(w[1])) return false;
++            variable = w[2];
++            block = pointees.at(w[1]);
++        }
++        i += n;
++    }
++    if (!variable) return true;
++    std::array<uint32_t, 4> values{uint32_t(heap), uint32_t(heap >> 32), uint32_t(code), uint32_t(code >> 32)};
++    std::array<uint32_t, 4> ids{};
++    std::unordered_map<uint32_t, unsigned> tail_pointers;
++    std::vector<uint32_t> result(words.begin(), words.begin() + 5);
++    result.reserve(words.size() + 16);
++    uint32_t zero = 0;
++    bool declared = false;
++    for (size_t i = 5; i < words.size();) {
++        const auto* w = &words[i];
++        unsigned n = w[0] >> 16, op = w[0] & 65535;
++        i += n;
++        if (op == 30 && n >= 2 && w[1] == block) { // OpTypeStruct
++            if (n != 7 || w[3] != w[4] || w[3] != w[5] || w[3] != w[6]) return false;
++            scalar = w[3];
++            result.insert(result.end(), {(3u << 16) | 30u, block, w[2]});
++            continue;
++        }
++        if ((op == 72 || op == 6) && n >= 4 && w[1] == block && w[2] > 0) {
++            if (op == 72 && (n != 5 || w[3] != 35 || w[2] > 4 || w[4] != 124 + 4*w[2])) return false;
++            continue;
++        }
++        if (op == 54 && !declared) { // constants must precede the first function
++            if (!scalar) return false;
++            zero = result[3]++;
++            result.insert(result.end(), {(4u << 16) | 43u, scalar, zero, 0u});
++            for (unsigned k = 0; k < 4; ++k) {
++                ids[k] = result[3]++;
++                result.insert(result.end(), {(4u << 16) | 43u, scalar, ids[k], values[k]});
++            }
++            declared = true;
++        }
++        if ((op == 65 || op == 66) && n >= 5 && w[3] == variable) {
++            auto it = constants.find(w[4]);
++            if (it == constants.end() || it->second > 4) return false;
++            if (it->second) {
++                if (n != 5 || !declared) return false;
++                tail_pointers[w[2]] = it->second - 1;
++                // Keep the pointer ID valid for debug names. Point it at an unused
++                // read of user register zero. All translated tail reads are OpLoad.
++                result.insert(result.end(), {(6u << 16) | op, w[1], w[2], variable, zero, zero});
++                continue;
++            }
++        }
++        if (op == 61 && n >= 4 && tail_pointers.count(w[3])) {
++            if (w[1] != scalar || n != 4) return false;
++            result.insert(result.end(), {(4u << 16) | 83u, scalar, w[2], ids[tail_pointers.at(w[3])]});
++            continue;
++        }
++        result.insert(result.end(), w, w + n);
++    }
++    if (!declared) return false;
++    words.swap(result);
++    return true;
++}
++} // namespace leonida
+--- a/runtime/shims/d3d12_vulkan_device.cpp
++++ b/runtime/shims/d3d12_vulkan_device.cpp
+@@ -53,6 +53,7 @@
+ #include "../src/dstorage_trace.h"
+ #include "../src/title_page_watch.h"
+ #include "../src/guarded_copy.h"
++#include "../src/spirv_fixed_tail.h"
+ #include "../src/title_geometry_watch.h"
+ #include "../src/title_texture_memory.h"
+ #include "../src/title_texture_refresh.h"
+@@ -8186,16 +8187,17 @@
+         --live_pipeline_state_count;
+     }
+ 
+-    // Pipeline layouts declare the whole 144-byte block as one push-constant range. A device whose
+-    // maxPushConstantsSize is smaller (128 bytes is the Vulkan minimum, which some Intel and mobile drivers
+-    // report) needs the uniform-buffer tail #224 flags with push_constants_need_fallback, which is not built yet,
+-    // so pipelines are refused there with the limit named instead of breaking VUID-VkPushConstantRange-size-00298.
++    bool fixed_address_tail() const {
++        const auto limit = device_.info.max_push_constants_size;
++        return limit >= 128 && limit < sizeof(leonida::ShaderUserData);
++    }
+     bool push_constants_fit() const {
+-        const std::uint32_t limit = device_.info.max_push_constants_size;
+-        if (limit == 0 || limit >= sizeof(leonida::ShaderUserData)) return true;  // 0: not queried
+-        log_once("pipelines need 144 bytes of push constants (uniform-buffer fallback not built yet); "
+-                 "maxPushConstantsSize",
+-                 int(limit));
++        return !device_.info.max_push_constants_size || device_.info.max_push_constants_size >= 128;
++    }
++    bool adapt_shader(std::vector<std::uint32_t>& words) const {
++        if (!fixed_address_tail() || leonida::specialize_address_tail(words, device_.arena.address, code_base_))
++            return true;
++        log_once("128-byte push constants: unrecognized shader layout", 0);
+         return false;
+     }
+ 
+@@ -8594,6 +8596,16 @@
+                 return stream_unsupported("FullyCoveredEXT needs an enabled Tier 3 shader ABI and device properties; stage", int(stage.bit));
+             }
+         }
++        if (code_stage) {
++            VkDeviceSize offset = 0;
++            if (!device_.arena_allocate(code_stage->fssm.size(), 256, offset, DeviceState::arena_shader)) return E_OUTOFMEMORY;
++            std::memcpy(device_.arena.mapped + offset, code_stage->fssm.data(), code_stage->fssm.size());
++            code_bytes_ = code_stage->fssm.size();
++            code_base_ = offset;
++            graphics_.code_base = offset;
++        }
++        for (auto& stage : stages)
++            if (!stage.words.empty() && !adapt_shader(stage.words)) return E_INVALIDARG;
+         if (std::getenv("LEONIDA_LOG_EXE_PIPELINES")) log_exe_pipeline(stages[0].entry, stages[2].entry, desc);
+         // --f16-interp-fallback (SHADER-378): align/synthesize VS decoded f16 halves for this (VS, PS) pair before
+         // creating the shader modules so colliding PS and high-param producers link within MoltenVK's 30 locations.
+@@ -8998,7 +9010,8 @@
+         for (const Stage& stage : stages)
+             if (stage.bit != VK_SHADER_STAGE_GEOMETRY_BIT || device_.info.features.geometryShader)
+                 graphics_.push_stages |= stage.bit;
+-        const VkPushConstantRange push{graphics_.push_stages, 0, sizeof(leonida::ShaderUserData)};
++        graphics_.push_bytes = fixed_address_tail() ? 128u : sizeof(leonida::ShaderUserData);
++        const VkPushConstantRange push{graphics_.push_stages, 0, graphics_.push_bytes};
+         VkPipelineLayoutCreateInfo layout_info{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+         layout_info.pushConstantRangeCount = 1;
+         layout_info.pPushConstantRanges = &push;
+@@ -9050,14 +9063,6 @@
+         };
+         graphics_.large = spirv_bytes >= leonida::PipelineCompiles::large_spirv_bytes;
+ 
+-        if (code_stage) {
+-            VkDeviceSize offset = 0;
+-            if (!device_.arena_allocate(code_stage->fssm.size(), 256, offset, DeviceState::arena_shader)) return E_OUTOFMEMORY;
+-            std::memcpy(device_.arena.mapped + offset, code_stage->fssm.data(), code_stage->fssm.size());
+-            code_bytes_ = code_stage->fssm.size();
+-            code_base_ = offset;
+-            graphics_.code_base = offset;
+-        }
+         // LOCAL DIAGNOSTIC: what this pipeline is, for the fsdraw probe's draw lines
+         if (leonida::local_diagnostics()) {
+             const auto& rt0 = desc.BlendState.RenderTarget[0];
+@@ -9167,7 +9172,8 @@
+             std::fprintf(stderr, "[rt] d3d12: %s.spv is missing\n", entry->name.c_str());
+             return E_FAIL;
+         }
+-        const VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(leonida::ShaderUserData)};
++        pipeline_.push_bytes = fixed_address_tail() ? 128u : sizeof(leonida::ShaderUserData);
++        const VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT, 0, pipeline_.push_bytes};
+         VkPipelineLayoutCreateInfo layout_info{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+         layout_info.pushConstantRangeCount = 1;
+         layout_info.pPushConstantRanges = &push;
+@@ -9179,6 +9185,15 @@
+             pipeline_.bindless_set = device_.bindless->set();
+         }
+         if (vk.vkCreatePipelineLayout(dev, &layout_info, nullptr, &pipeline_.layout) != VK_SUCCESS) return E_FAIL;
++        // The code base: shaders read constant tables embedded in their own program through s_getpc_b64. The
++        // translator's code offsets are into the bytes the key hashes (the FSSM blob, or the kind-6 program).
++        if (entry->uses_code_base || !entry->code_base_known) {
++            const auto& code = program.bytes;
++            if (!device_.arena_allocate(code.size(), 256, code_base_, DeviceState::arena_shader)) return E_OUTOFMEMORY;
++            std::memcpy(device_.arena.mapped + code_base_, code.data(), code.size());
++            code_bytes_ = code.size();
++            pipeline_.code_base = code_base_;
++        }
+         compute_entry_ = entry;
+         stage_bytes_ = spirv_bytes;
+         // The title creates hundreds of compute pipelines from job threads during startup and one of its init tasks
+@@ -9220,15 +9235,6 @@
+         } else if (!build_compute("compute-create")) {
+             return E_FAIL;
+         }
+-        // The code base: shaders read constant tables embedded in their own program through s_getpc_b64. The
+-        // translator's code offsets are into the bytes the key hashes (the FSSM blob, or the kind-6 program).
+-        if (entry->uses_code_base || !entry->code_base_known) {
+-            const auto& code = program.bytes;
+-            if (!device_.arena_allocate(code.size(), 256, code_base_, DeviceState::arena_shader)) return E_OUTOFMEMORY;
+-            std::memcpy(device_.arena.mapped + code_base_, code.data(), code.size());
+-            code_bytes_ = code.size();
+-            pipeline_.code_base = code_base_;
+-        }
+         device_.context->add_pipeline(id(), pipeline_,
+                                       device_.info.device_fault_diagnostics ? entry->name.c_str() : nullptr);
+         registered_ = true;
+@@ -9254,6 +9260,7 @@
+         std::unique_lock<std::mutex> big_lock(big_compile, std::defer_lock);
+         if (serial_big_compile(stage_bytes_)) big_lock.lock();
+         auto words = library->spirv(*entry);
++        if (!words.empty() && !adapt_shader(words)) return VK_NULL_HANDLE;
+         if (words.empty()) {
+             std::fprintf(stderr, "[rt] d3d12: %s.spv is missing or not SPIR-V\n", entry->name.c_str());
+             return VK_NULL_HANDLE;
+@@ -9637,6 +9644,7 @@
+             const StageSource& source = sources_[i];
+             if (source.kind != StageSource::library) continue;
+             words[i] = library->spirv(*source.entry);
++            if (!words[i].empty() && !adapt_shader(words[i])) { why = "unsupported push layout"; return false; }
+             if (words[i].empty()) {
+                 why = source.entry->name + ".spv is missing or not SPIR-V";
+                 return false;
+@@ -18654,7 +18662,7 @@
+     if (info.push_constants_need_fallback) {
+         std::fprintf(stderr,
+                      "[rt] d3d12: WARNING: GPU maxPushConstantsSize (%u bytes) is below the 144 bytes required by "
+-                     "the shader contract; uniform-buffer fallback required for the 16-byte tail\n",
++                     "the shader contract; specializing the address tail in pipeline modules\n",
+                      chosen.limits.maxPushConstantsSize);
+     }
+ 
+--- a/runtime/src/vulkan_replay.h
++++ b/runtime/src/vulkan_replay.h
+@@ -870,6 +870,7 @@
+     // first use is always built where prepare() meets it. Not used with async_build. See PipelineCompiles.
+     VkPipeline (*built)(void*) = nullptr;
+     bool large = false;        // compiled one after another with the other large ones (PipelineCompiles)
++    std::uint32_t push_bytes = 144;
+     bool skipped = false;      // never built on request (LEONIDA_SKIP_COMPUTE): its dispatches are dropped
+ };
+ 
+@@ -904,6 +905,7 @@
+     std::uint32_t samples = 1;  // rasterizationSamples; every bound attachment must have this count
+     bool async_build = false;
+     bool nonunit_vertex_divisor = false;  // an actual instance divisor > 1, not a zero-stride emulation
++    std::uint32_t push_bytes = 144;
+ };
+ 
+ // The 144-byte push-constant block every translated shader declares: s0..s31, heap base, code base.
+@@ -5026,7 +5028,7 @@
+                     vk.bind_descriptor_sets(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline.layout, 0,
+                                             1, &set0, 0, nullptr);
+                 }
+-                vk.push_constants(command_buffer, p.pipeline.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(data),
++                vk.push_constants(command_buffer, p.pipeline.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, p.pipeline.push_bytes,
+                                   &data);
+             }
+             for (std::uint32_t k = 0; k < ind->max_count; ++k) {
+@@ -5151,7 +5153,7 @@
+                 vk.bind_descriptor_sets(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline.layout, 0, 1,
+                                         &set0, 0, nullptr);
+             }
+-            vk.push_constants(command_buffer, p.pipeline.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(data), &data);
++            vk.push_constants(command_buffer, p.pipeline.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, p.pipeline.push_bytes, &data);
+             vk.dispatch(command_buffer, dispatch->x, dispatch->y, dispatch->z);
+         } else if (raster.state) {
+             const Draw* draw = raster.state;
+@@ -5235,7 +5237,7 @@
+                 vk.bind_descriptor_sets(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, graphics.layout, 0, 1,
+                                         &set0, 0, nullptr);
+             }
+-            vk.push_constants(command_buffer, graphics.layout, graphics.push_stages, 0, sizeof(data), &data);
++            vk.push_constants(command_buffer, graphics.layout, graphics.push_stages, 0, graphics.push_bytes, &data);
+             // Translated vertex shaders write D3D clip coordinates (y up); a negative-height viewport keeps the
+             // image upright, and winding as D3D12 sees it.
+             if (graphics.viewport_with_count) {

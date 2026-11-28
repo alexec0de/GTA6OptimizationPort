@@ -1,0 +1,62 @@
+diff --git a/runtime/shims/d3d12_trace.h b/runtime/shims/d3d12_trace.h
+index 9c749b8..eb4407f 100644
+--- a/runtime/shims/d3d12_trace.h
++++ b/runtime/shims/d3d12_trace.h
+@@ -22,6 +22,11 @@ inline bool enabled() noexcept {
+ }
+ 
+ // Callers supply fixed method names and outcomes only. Keep one ordered record per call across threads.
++// Keep representative failures during startup. Explicit tracing retains every individual failure.
++inline bool log_pipeline_failure(unsigned long long count) noexcept {
++    return enabled() || count <= 4 || (count & (count - 1)) == 0;
++}
++
+ inline void record(const char* method, const char* outcome = "called") noexcept {
+     if (!enabled()) return;
+     static std::mutex mutex;
+diff --git a/runtime/shims/d3d12_xs_device.cpp b/runtime/shims/d3d12_xs_device.cpp
+index 61e795d..ff51e6d 100644
+--- a/runtime/shims/d3d12_xs_device.cpp
++++ b/runtime/shims/d3d12_xs_device.cpp
+@@ -4659,7 +4659,8 @@ HRESULT proxy_create_compute_pipeline_from_native_code(DeviceProxy* self, const
+     static std::atomic<std::uint64_t> calls{0};
+     const std::uint64_t call = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+     const HRESULT hr = self->real->CreateComputePipelineState(&pc_desc, *riid, out);
+-    if (FAILED(hr))
++    static std::atomic<unsigned long long> failures{0};
++    if (FAILED(hr) && d3d12_trace::log_pipeline_failure(failures.fetch_add(1, std::memory_order_relaxed) + 1))
+         std::fprintf(stderr,
+                      "[rt] d3d12_xs: slot 67 call %llu failed with 0x%08lx (kind 0 %llu B, kind 1 %llu B, kind 6 %llu B, "
+                      "kind 7 %llu B)\n",
+diff --git a/runtime/src/shader_library.h b/runtime/src/shader_library.h
+index a359287..912240f 100644
+--- a/runtime/src/shader_library.h
++++ b/runtime/src/shader_library.h
+@@ -1047,6 +1047,7 @@ public:
+         const std::string hash = sha256_hex(program.bytes);
+         if (program.kind == ComputeProgram::Kind::fssm) return candidates(stage, hash);
+         auto all = fspx_candidates(stage, hash);
++        if (all.empty()) return all;
+         if (!program.state.empty()) {
+             const std::string state = sha256_hex(program.state);
+             std::erase_if(all, [&](const ShaderEntry* e) { return e->fspx_state_sha256 != state; });
+diff --git a/runtime/shims/d3d12_vulkan_device.cpp b/runtime/shims/d3d12_vulkan_device.cpp
+index a743344..7579260 100644
+--- a/runtime/shims/d3d12_vulkan_device.cpp
++++ b/runtime/shims/d3d12_vulkan_device.cpp
+@@ -9062,9 +9086,12 @@ public:
+                                      "state: its translations differ\n", leonida::sha256_hex(program.bytes).c_str());
+                 return E_INVALIDARG;
+             }
+-            std::fprintf(stderr, "[rt] d3d12: no translated compute shader for %s sha256 %s\n",
+-                         fspx ? (program.state.empty() ? "FSPX kind-6" : "FSPX kind-6 and kind-0") : "FSSM",
+-                         leonida::sha256_hex(program.bytes).c_str());
++            static std::atomic<unsigned long long> missing{0};
++            const auto count = missing.fetch_add(1, std::memory_order_relaxed) + 1;
++            if (d3d12_trace::log_pipeline_failure(count))
++                std::fprintf(stderr, "[rt] d3d12: no translated compute shader for %s sha256 %s (%llu misses)\n",
++                             fspx ? (program.state.empty() ? "FSPX kind-6" : "FSPX kind-6 and kind-0") : "FSSM",
++                             leonida::sha256_hex(program.bytes).c_str(), count);
+             return stub_or(E_INVALIDARG, "compute");
+         }
+         // Set 0 (bindless images, samplers, the descriptor hash table): the device keeps it, and a pipeline whose

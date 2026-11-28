@@ -1,0 +1,21 @@
+--- a/runtime/shims/d3d12_vulkan_device.cpp
++++ b/runtime/shims/d3d12_vulkan_device.cpp
+@@ -13489,6 +13489,18 @@
+         }
+         if (desc->ByteStride % 4) return E_INVALIDARG;
+         if (!out) return E_UNEXPECTED;  // the host's answer for a valid description and no output
++        // ExecuteIndirect already handles an indirect mesh signature as a recorded skip.
++        // Allow the title to allocate that metadata on the legacy GPU frontend path.
++        if (!state_.info.mesh_shader &&
++            desc->pArgumentDescs[desc->NumArgumentDescs - 1].Type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH) {
++            char value[2] = {};
++            if (GetEnvironmentVariableA("GTA6_GPU_MESH_SIGNATURE", value, sizeof(value)) == 1 && value[0] == '1') {
++                log_once("GPU frontend: accepting indirect mesh signature as metadata; mesh draws unavailable", 0);
++                return create_command_signature(leonida::IndirectKind::dispatch_mesh, desc->ByteStride,
++                                                static_cast<UINT>(size), riid, out, identity(),
++                                                {desc->pArgumentDescs, desc->NumArgumentDescs - 1});
++            }
++        }
+         leonida::IndirectKind kind;
+         switch (desc->pArgumentDescs[desc->NumArgumentDescs - 1].Type) {
+         case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW: kind = leonida::IndirectKind::draw; break;

@@ -1,0 +1,48 @@
+diff --git a/runtime/shims/title_hud.h b/runtime/shims/title_hud.h
+index 6b8335f..e8c84a2 100644
+--- a/runtime/shims/title_hud.h
++++ b/runtime/shims/title_hud.h
+@@ -68,7 +68,10 @@ private:
+     static constexpr DWORD interval_ms = 500;
+ 
+     void run() {
+-        Microsoft::WRL::ComPtr<IDXGIAdapter3> adapter = gpu_adapter();
++        const wchar_t* caption = _wgetenv(L"GTA6_WINDOW_TITLE");
++        const bool compact = caption && *caption;
++        Microsoft::WRL::ComPtr<IDXGIAdapter3> adapter;
++        if (!compact) adapter = gpu_adapter();
+         std::uint64_t last_presents = 0, last_compile_ns = 0;
+         LARGE_INTEGER last;
+         QueryPerformanceCounter(&last);
+@@ -86,6 +89,15 @@ private:
+             const double fps = seconds > 0 ? double(frames) / seconds : 0.0;
+             const double frame_ms = frames ? seconds * 1000.0 / double(frames) : 0.0;
+ 
++            if (compact) {
++                wchar_t text[512];
++                _snwprintf_s(text, _countof(text), _TRUNCATE, L"%.460ls | %.1f FPS", caption, fps);
++                DWORD_PTR ignored = 0;
++                SendMessageTimeoutW(window_, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(text),
++                                    SMTO_ABORTIFHUNG, interval_ms, &ignored);
++                continue;
++            }
++
+             wchar_t memory[96] = L"RAM -";
+             PROCESS_MEMORY_COUNTERS_EX counters{};
+             counters.cb = sizeof counters;
+diff --git a/runtime/src/vulkan_present.h b/runtime/src/vulkan_present.h
+index d494233..d801793 100644
+--- a/runtime/src/vulkan_present.h
++++ b/runtime/src/vulkan_present.h
+@@ -1276,6 +1288,11 @@ private:
+     }
+     // Scaling blits filter bilinearly when the source format allows it, else take the nearest texel.
+     VkFilter blit_filter(VkFormat source) {
++        static const bool nearest = [] {
++            char value[2] = {};
++            return GetEnvironmentVariableA("GTA6_NEAREST_PRESENT", value, sizeof value) == 1 && value[0] == '1';
++        }();
++        if (nearest) return VK_FILTER_NEAREST;
+         return (format_features(source) & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) ? VK_FILTER_LINEAR
+                                                                                               : VK_FILTER_NEAREST;
+     }

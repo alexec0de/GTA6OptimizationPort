@@ -1,0 +1,20 @@
+--- a/runtime/shims/xmem.cpp
++++ b/runtime/shims/xmem.cpp
+@@ -313,7 +313,16 @@
+ constexpr DWORD kPageGraphicsMask = 0x0007F800;
+ 
+ DWORD host_protect(DWORD p) {
+-    const DWORD cpu = p & ~kPageGraphicsMask;
++    DWORD cpu = p & ~kPageGraphicsMask;
++    // A software Vulkan driver reads guest upload memory on the CPU. Ordinary
++    // cached RAM avoids expensive reads from write-combined graphics allocations.
++    if ((p & kPageGraphicsMask) && (cpu & PAGE_WRITECOMBINE)) {
++        static const bool cached = [] {
++            const char* v = std::getenv("LEONIDA_CACHED_GRAPHICS_RAM");
++            return v && v[0] == '1' && v[1] == 0;
++        }();
++        if (cached) cpu &= ~DWORD(PAGE_WRITECOMBINE);
++    }
+     return cpu ? cpu : PAGE_NOACCESS;
+ }
+ 

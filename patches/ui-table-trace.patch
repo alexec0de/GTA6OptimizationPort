@@ -1,0 +1,136 @@
+diff --git a/runtime/shims/d3d12_vulkan_device.cpp b/runtime/shims/d3d12_vulkan_device.cpp
+index a743344..1c93666 100644
+--- a/runtime/shims/d3d12_vulkan_device.cpp
++++ b/runtime/shims/d3d12_vulkan_device.cpp
+@@ -4780,6 +4780,12 @@ struct DeviceState {
+     void note_image_address(std::uint64_t address, const void* resource) {
+         std::lock_guard lock(descriptor_mutex);
+         images_by_address[address] = resource;
++        static const bool trace_ui = std::getenv("LEONIDA_TRACE_UI_TABLE") != nullptr;
++        if (trace_ui) {
++            auto& probe = leonida::fsdraw::state();
++            std::lock_guard probe_lock(probe.mutex);
++            probe.ui_images[address] = reinterpret_cast<std::uintptr_t>(resource);
++        }
+     }
+     // The texture registered at `address` (a title-placed texture's address can be taken over by a later one).
+     const void* image_owner(std::uint64_t address) {
+@@ -4792,6 +4798,16 @@ struct DeviceState {
+     void forget_image(std::uint64_t address) {
+         std::lock_guard lock(descriptor_mutex);
+         images_by_address.erase(address);
++        if (std::getenv("LEONIDA_TRACE_UI_TABLE")) {
++            auto& probe = leonida::fsdraw::state();
++            std::lock_guard probe_lock(probe.mutex);
++            const auto it = probe.ui_images.find(address);
++            if (it != probe.ui_images.end()) {
++                std::uint64_t retired = it->second;
++                probe.scaleform_target.compare_exchange_strong(retired, 0);
++                probe.ui_images.erase(it);
++            }
++        }
+         forget_image_views_locked(address);
+     }
+     void forget_image_views_locked(std::uint64_t address) {
+@@ -15627,7 +15647,7 @@ public:
+             std::memcpy(data, &pc_opts, sizeof(pc_opts));
+             if (size == kConsoleOptionsSize) {
+                 // Console titles query D3D12_FEATURE_D3D12_OPTIONS with a 0x40-byte (16-dword) buffer
+-                // (docs/d3d12_xs_surface.md §7.1): fill the 0x3C-byte PC prefix and zero the trailing 4 bytes.
++                // (docs/d3d12_xs_surface.md В§7.1): fill the 0x3C-byte PC prefix and zero the trailing 4 bytes.
+                 std::memset(static_cast<std::uint8_t*>(data) + sizeof(pc_opts), 0, sizeof(UINT));
+             }
+             return d3d12_trace::result(method, S_OK);
+diff --git a/runtime/src/fsdraw_probe.h b/runtime/src/fsdraw_probe.h
+index 180b02b..e7555f5 100644
+--- a/runtime/src/fsdraw_probe.h
++++ b/runtime/src/fsdraw_probe.h
+@@ -29,6 +29,9 @@ struct State {
+     std::uint64_t arena_size = 0;
+     std::vector<std::uint64_t> readback;  // render targets of fullscreen draws (besides the presented source)
+     std::uint64_t presented_source = 0;
++    std::unordered_map<std::uint64_t, std::uintptr_t> ui_images;
++    std::atomic<std::uint64_t> ui_texture_address{0};
++    std::atomic<std::uint64_t> scaleform_target{0};
+     std::unordered_map<std::uint64_t, std::uint64_t> table_origin;  // translated table VA -> title VA
+     std::unordered_map<std::uint64_t, std::pair<std::uint64_t, std::uint32_t>> cbv_origin;  // V# base -> location, size
+ };
+diff --git a/runtime/src/vulkan_present.h b/runtime/src/vulkan_present.h
+index d494233..13d8456 100644
+--- a/runtime/src/vulkan_present.h
++++ b/runtime/src/vulkan_present.h
+@@ -785,6 +785,18 @@ private:
+             presented_ % std::uint64_t(capture_every_) == 0)
+         {
+             probe_read_source(id, presented_ + 1, path);
++            auto& probe = fsdraw::state();
++            if (const auto target = probe.scaleform_target.load())
++                probe_read_source(target, presented_ + 1, "Scaleform at present", "scaleform");
++            if (const auto address = probe.ui_texture_address.load()) {
++                std::uintptr_t resource = 0;
++                {
++                    std::lock_guard lock(probe.mutex);
++                    const auto it = probe.ui_images.find(address);
++                    if (it != probe.ui_images.end()) resource = it->second;
++                }
++                if (resource) probe_read_source(resource, presented_ + 1, "UI texture at present", "ui-input");
++            }
+             // LOCAL DIAGNOSTIC (fsdraw): the render targets of the frame's fullscreen draws, read back with it.
+             for (const std::uint64_t target : fsdraw::targets())
+                 if (target != id) probe_read_source(target, presented_ + 1, "fullscreen-draw target", "target");
+diff --git a/runtime/src/vulkan_replay.h b/runtime/src/vulkan_replay.h
+index 5a3e569..013e79e 100644
+--- a/runtime/src/vulkan_replay.h
++++ b/runtime/src/vulkan_replay.h
+@@ -34,6 +34,7 @@
+ // A list that needs a missing function fails with ReplayResult::unsupported before anything is written.
+ 
+ #include "command_list.h"
++#include "fsdraw_probe.h"
+ #include "indirect_draw_stats.h"
+ #include "deferred_image_binding.h"
+ #include "vulkan_device_fault.h"
+@@ -3105,8 +3106,8 @@ inline void plan_statistics_segments(PreparedList& out) {
+ }
+ 
+ // Overlapping pipeline-statistics queries (D3D-252): the same physical-segment layout the occlusion planner
+-// builds, in the statistics pool. Each Begin and End of a statistics query — and every non-timestamp resolve
+-// while one runs, because its helper dispatch would be counted — closes the one open physical query and opens
++// builds, in the statistics pool. Each Begin and End of a statistics query вЂ” and every non-timestamp resolve
++// while one runs, because its helper dispatch would be counted вЂ” closes the one open physical query and opens
+ // a new one, so each logical query keeps a contiguous slot range and its result is the sum of that range
+ // (statistics_sum.comp). A Begin or End of another query kind leaves the segments alone.
+ inline ReplayResult plan_overlapping_statistics_segments(PreparedList& out) {
+@@ -5202,6 +5203,32 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
+             std::copy(draw->user_data.begin(), draw->user_data.end(), data.s);
+             data.heap_base = vk.heap_base;
+             data.code_base = graphics.code_base;
++            // Inspect the two reads made by the retail UI shader pair, after table refresh.
++            static const bool trace_ui = std::getenv("LEONIDA_TRACE_UI_TABLE") != nullptr;
++            const auto ui_pipeline = trace_ui ? fsdraw::pipeline(draw->pipeline) : std::string{};
++            if (trace_ui && !d.colors.empty() && ui_pipeline.find("ps %FVertexCxformEAlpha_") != std::string::npos) {
++                fsdraw::state().scaleform_target = d.colors[0].id;
++                static std::atomic<unsigned> draws{0};
++                const unsigned sample = ++draws;
++                if (sample <= 12 || sample == 600) {
++                    std::uint32_t descriptor[4]{};
++                    if (fsdraw::arena_words(data.s[8], descriptor, 4))
++                        std::fprintf(stderr, "[rt] Scaleform replay %u: s8=%08x matrix descriptor [%s]\n",
++                                     sample, data.s[8], fsdraw::hex_words(descriptor, 4).c_str());
++                }
++            }
++            if (trace_ui && ui_pipeline.find("ps default_ps_tex_c32788bc") != std::string::npos) {
++                static std::atomic<unsigned> samples{0};
++                const unsigned sample = ++samples;
++                std::uint32_t words[16]{};
++                if (fsdraw::arena_words(data.s[8], words, 16)) {
++                    fsdraw::state().ui_texture_address = ((std::uint64_t(words[9] & 255) << 32) | words[8]) << 8;
++                    if (sample <= 4 || sample == 120 || sample == 600)
++                        std::fprintf(stderr, "[rt] UI replay %u: s8=%08x slot0 [%s] PS texture at +32 [%s]\n",
++                                     sample, data.s[8], fsdraw::hex_words(words, 8).c_str(),
++                                     fsdraw::hex_words(words + 8, 8).c_str());
++                }
++            }
+             vk.bind_pipeline(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, d.pipeline);
+             if (graphics.bindless_set) {
+                 const VkDescriptorSet set0 = vk.bindless_set ? vk.bindless_set : graphics.bindless_set;

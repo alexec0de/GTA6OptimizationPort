@@ -1,0 +1,40 @@
+OpCapability Shader
+%glsl = OpExtInstImport "GLSL.std.450"
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %main "main" %color %factor %add %mul %out
+OpExecutionMode %main OriginUpperLeft
+OpDecorate %color Location 0
+OpDecorate %factor Location 1
+OpDecorate %add Location 2
+OpDecorate %mul Location 3
+OpDecorate %out Location 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%float = OpTypeFloat 32
+%v4 = OpTypeVector %float 4
+%in = OpTypePointer Input %v4
+%output = OpTypePointer Output %v4
+%zero = OpConstant %float 0
+%one = OpConstant %float 1
+%zeros = OpConstantComposite %v4 %zero %zero %zero %zero
+%ones = OpConstantComposite %v4 %one %one %one %one
+%color = OpVariable %in Input
+%factor = OpVariable %in Input
+%add = OpVariable %in Input
+%mul = OpVariable %in Input
+%out = OpVariable %output Output
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%c = OpLoad %v4 %color
+%f = OpLoad %v4 %factor
+%a = OpLoad %v4 %add
+%m = OpLoad %v4 %mul
+%transformed = OpExtInst %v4 %glsl Fma %c %m %a
+%clamped = OpExtInst %v4 %glsl FClamp %transformed %zeros %ones
+%alpha = OpCompositeExtract %float %clamped 3
+%coverage = OpCompositeExtract %float %f 3
+%resultAlpha = OpFMul %float %alpha %coverage
+%rgba = OpCompositeInsert %v4 %resultAlpha %clamped 3
+OpStore %out %rgba
+OpReturn
+OpFunctionEnd

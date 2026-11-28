@@ -1,0 +1,125 @@
+; Instantiated for a single transform or a per-vertex transform index by Build.cmd.
+OpCapability Shader
+OpCapability Int64
+OpCapability PhysicalStorageBufferAddresses
+OpExtension "SPV_KHR_physical_storage_buffer"
+OpMemoryModel PhysicalStorageBuffer64 GLSL450
+OpEntryPoint Vertex %main "main" %pc %inColor %inFactors %inPos %position %o0 %o1 %o2 %o3
+OpDecorate %inColor Location 0
+OpDecorate %inFactors Location 1
+OpDecorate %inPos Location 2
+OpDecorate %position BuiltIn Position
+OpDecorate %o0 Location 0
+OpDecorate %o1 Location 1
+OpDecorate %o2 Location 2
+OpDecorate %o3 Location 3
+OpDecorate %registers ArrayStride 4
+OpDecorate %push Block
+OpMemberDecorate %push 0 Offset 0
+OpMemberDecorate %push 1 Offset 128
+OpMemberDecorate %push 2 Offset 132
+OpMemberDecorate %push 3 Offset 136
+OpMemberDecorate %push 4 Offset 140
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%uint = OpTypeInt 32 0
+%ulong = OpTypeInt 64 0
+%float = OpTypeFloat 32
+%v2 = OpTypeVector %float 2
+%v4 = OpTypeVector %float 4
+%u4 = OpTypeVector %uint 4
+%zero = OpConstant %uint 0
+%one = OpConstant %uint 1
+%two = OpConstant %uint 2
+%three = OpConstant %uint 3
+%eight = OpConstant %uint 8
+%sixteen = OpConstant %uint 16
+%count = OpConstant %uint 32
+%mask = OpConstant %uint 65535
+%strideMask = OpConstant %uint 16383
+%f0 = OpConstant %float 0
+%f1 = OpConstant %float 1
+%scale = OpConstant %float 1020
+%bias = OpConstant %float 0.1
+%bool = OpTypeBool
+%outside = OpConstantComposite %v4 %f1 %f1 %f1 %f0
+%zeros = OpConstantComposite %v4 %f0 %f0 %f0 %f0
+%registers = OpTypeArray %uint %count
+%push = OpTypeStruct %registers %uint %uint %uint %uint
+%pPush = OpTypePointer PushConstant %push
+%pWord = OpTypePointer PushConstant %uint
+%pDesc = OpTypePointer PhysicalStorageBuffer %u4
+%pRow = OpTypePointer PhysicalStorageBuffer %v4
+%input2 = OpTypePointer Input %v2
+%input4 = OpTypePointer Input %v4
+%output4 = OpTypePointer Output %v4
+%pc = OpVariable %pPush PushConstant
+%inColor = OpVariable %input4 Input
+%inFactors = OpVariable %input4 Input
+%inPos = OpVariable %input2 Input
+%position = OpVariable %output4 Output
+%o0 = OpVariable %output4 Output
+%o1 = OpVariable %output4 Output
+%o2 = OpVariable %output4 Output
+%o3 = OpVariable %output4 Output
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%hp0 = OpAccessChain %pWord %pc %one
+%hp1 = OpAccessChain %pWord %pc %two
+%heapLo = OpLoad %uint %hp0
+%heapHi = OpLoad %uint %hp1
+%lo64 = OpUConvert %ulong %heapLo
+%hi64 = OpUConvert %ulong %heapHi
+%shifted = OpShiftLeftLogical %ulong %hi64 %count
+%heap = OpBitwiseOr %ulong %lo64 %shifted
+%tp = OpAccessChain %pWord %pc %zero %eight
+%table32 = OpLoad %uint %tp
+%tableOffset = OpUConvert %ulong %table32
+%tableAddr = OpIAdd %ulong %heap %tableOffset
+%table = OpConvertUToPtr %pDesc %tableAddr
+%desc = OpLoad %u4 %table Aligned 4
+%dl = OpCompositeExtract %uint %desc 0
+%dh = OpCompositeExtract %uint %desc 1
+%records = OpCompositeExtract %uint %desc 2
+%dh16 = OpBitwiseAnd %uint %dh %mask
+%dl64 = OpUConvert %ulong %dl
+%dh64 = OpUConvert %ulong %dh16
+%high = OpShiftLeftLogical %ulong %dh64 %count
+%rawOffset = OpBitwiseOr %ulong %high %dl64
+%offset48 = OpShiftLeftLogical %ulong %rawOffset %sixteen
+%baseOffset = OpShiftRightArithmetic %ulong %offset48 %sixteen
+%base = OpIAdd %ulong %heap %baseOffset
+%step = OpShiftRightLogical %uint %dh %sixteen
+%stride = OpBitwiseAnd %uint %step %strideMask
+%c = OpLoad %v4 %inColor
+%f = OpLoad %v4 %inFactors
+%xy = OpLoad %v2 %inPos
+; TRANSFORM_INDEX
+%last = OpIAdd %uint %row %three
+%valid = OpULessThan %bool %last %records
+OpSelectionMerge %done None
+OpBranchConditional %valid %draw %empty
+%draw = OpLabel
+; TRANSFORM_ROWS
+%x = OpCompositeExtract %float %xy 0
+%y = OpCompositeExtract %float %xy 1
+%vertex = OpCompositeConstruct %v4 %x %y %f0 %f1
+%cx = OpDot %float %vertex %r2
+%cy = OpDot %float %vertex %r3
+%clip = OpCompositeConstruct %v4 %cx %cy %f0 %f1
+OpStore %position %clip
+OpStore %o0 %c
+OpStore %o1 %f
+OpStore %o2 %r0
+OpStore %o3 %r1
+OpBranch %done
+%empty = OpLabel
+OpStore %position %outside
+OpStore %o0 %zeros
+OpStore %o1 %zeros
+OpStore %o2 %zeros
+OpStore %o3 %zeros
+OpBranch %done
+%done = OpLabel
+OpReturn
+OpFunctionEnd

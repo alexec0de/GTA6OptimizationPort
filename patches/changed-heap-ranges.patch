@@ -1,0 +1,71 @@
+--- a/runtime/shims/d3d12_vulkan_device.cpp
++++ b/runtime/shims/d3d12_vulkan_device.cpp
+@@ -384,7 +384,7 @@
+ 
+     // Brings every target up to date with the pages. Returns the bytes copied into them. With copy_aliased false, pages
+     // xmem maps at another address too are left as they are this time (DeviceState::refresh_shadows throttles them).
+-    std::size_t refresh(bool copy_aliased = true) {
++    std::size_t refresh(bool copy_aliased = true, bool changed_heap_pages_only = false) {
+         copy_aliased_ = copy_aliased;
+         jobs_.clear();
+         zeroed_.clear();
+@@ -561,13 +561,35 @@
+                      int(protect_error));
+         // The copies run without the lock: a write that faults meanwhile is let through and copied next time.
+         std::size_t copied = 0;
+-        for (const Job& job : jobs_)
+-            for_each_target(begin_ + job.offset, begin_ + job.offset + job.bytes,
+-                            [&](const Target& t, std::uintptr_t from, std::uintptr_t to) {
+-                                copy_run(t.shadow + (from - t.begin), reinterpret_cast<const std::uint8_t*>(from),
+-                                         to - from, job.streaming);
+-                                copied += to - from;
+-                            });
++        // A resource heap has one CPU mirror. Stage a small range so comparison and
++        // copying use the same guarded snapshot even when the title rewrites it.
++        if (changed_heap_pages_only) {
++            const Target& target = targets_.front();
++            alignas(64) std::uint8_t snapshot[16384];
++            changed_jobs_.clear();
++            for (const Job& job : jobs_) {
++                const std::size_t end = job.offset + job.bytes;
++                for (std::size_t at = job.offset; at < end;) {
++                    const std::size_t n = std::min(sizeof(snapshot), end - at);
++                    copy_run(snapshot, reinterpret_cast<const std::uint8_t*>(target.begin + at), n, job.streaming);
++                    if (std::memcmp(target.shadow + at, snapshot, n)) {
++                        std::memcpy(target.shadow + at, snapshot, n);
++                        changed_jobs_.push_back({at, n, job.streaming});
++                        copied += n;
++                    }
++                    at += n;
++                }
++            }
++            jobs_.swap(changed_jobs_);
++        } else {
++            for (const Job& job : jobs_)
++                for_each_target(begin_ + job.offset, begin_ + job.offset + job.bytes,
++                                [&](const Target& t, std::uintptr_t from, std::uintptr_t to) {
++                                    copy_run(t.shadow + (from - t.begin), reinterpret_cast<const std::uint8_t*>(from),
++                                             to - from, job.streaming);
++                                    copied += to - from;
++                                });
++        }
+         refresh_queries_ = queries;
+         return copied;
+     }
+@@ -1038,6 +1060,7 @@
+     std::uint64_t alias_generation_ = ~std::uint64_t(0);
+     std::uint64_t map_generation_ = ~std::uint64_t(0);
+     bool pinned_ = false;  // some page has kPinned
++    Vector<Job> changed_jobs_;  // reusable resource-heap ranges whose mirror changed
+     Vector<Job> jobs_;    // refresh() only, which DeviceState::shadow_mutex serializes
+     Vector<Job> zeroed_;  // likewise
+     DWORD protect_error_ = 0;  // a VirtualProtect refusal of this refresh(), logged after it
+@@ -3459,7 +3482,7 @@
+             return std::chrono::duration<double, std::milli>(b - a).count();
+         };
+         const auto t0 = clock::now();
+-        heap.copied += heap.pages->refresh();
++        heap.copied += heap.pages->refresh(true, heap.resource_heap);
+         heap.pages->for_each_zeroed([&](std::size_t offset, std::size_t bytes) {
+             std::memset(heap.copy + offset, 0, bytes);
+             std::memset(heap.previous + offset, 0, bytes);

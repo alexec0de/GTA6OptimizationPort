@@ -1,0 +1,67 @@
+diff --git a/tools/shader_library.py b/tools/shader_library.py
+index a74a820..cd95672 100644
+--- a/tools/shader_library.py
++++ b/tools/shader_library.py
+@@ -288,6 +288,8 @@ def main(argv=None) -> int:
+                         help="stages whose programs to write (default cs,ps,vs,ms; 'all' adds the unidentified slot)")
+     select.add_argument("--compute-hashes", metavar="FILE",
+                         help="extract only compute programs with these kind-6 SHA-256 hashes, one per line")
++    select.add_argument("--graphics-hashes", metavar="FILE",
++                        help="extract all stages of graphics pipelines containing these program SHA-256 hashes")
+     ap.add_argument("--disasm", action="store_true", help="also write disasm/<name>.s (needs llvm-mc, see LLVM_MC)")
+     ap.add_argument("--mcpu", default="gfx1013", help="llvm-mc CPU for --disasm (default gfx1013)")
+     ap.add_argument("--carve", help="a tools/shader_carve.py output folder: name each program's source shader by the "
+@@ -301,16 +303,18 @@ def main(argv=None) -> int:
+     if not a.out and not a.save:
+         ap.error("give --out, --save or both")
+     hashes = None
+-    if a.compute_hashes:
++    hash_file = a.compute_hashes or a.graphics_hashes
++    if hash_file:
++        option = "--compute-hashes" if a.compute_hashes else "--graphics-hashes"
+         if not a.out:
+-            ap.error("--compute-hashes needs --out")
++            ap.error(f"{option} needs --out")
+         try:
+-            with open(a.compute_hashes, encoding="utf-8") as f:
++            with open(hash_file, encoding="utf-8") as f:
+                 hashes = set(f.read().lower().split())
+         except (OSError, UnicodeError) as error:
+-            ap.error(f"cannot read --compute-hashes: {error}")
++            ap.error(f"cannot read {option}: {error}")
+         if not hashes or any(not re.fullmatch(r"[0-9a-f]{64}", h) for h in hashes):
+-            ap.error("--compute-hashes needs at least one SHA-256 digest")
++            ap.error(f"{option} needs at least one SHA-256 digest")
+     with open(a.src, "rb") as f:
+         head = f.read(4)
+         f.seek(0)
+@@ -337,8 +341,10 @@ def main(argv=None) -> int:
+     index_path = os.path.join(a.out, "index.json")
+     names = {i: program_name(i, lib["stage"].get(i)) for i in range(lib["header"]["programs"])}
+     want = None if a.stages == "all" else set(a.stages.split(","))
+-    if hashes is not None:
++    if a.compute_hashes:
+         want = {"cs"}
++    elif a.graphics_hashes:
++        want = {"ps", "vs", "ms", "gs"}
+     variants, compute_names = compute_variants(b, lib, names)
+     selected = [i for i in names if want is None or lib["stage"].get(i, set()) & want]
+     if hashes is not None:
+@@ -346,7 +352,16 @@ def main(argv=None) -> int:
+         selected = [i for i in selected if matching[i] in hashes]
+         missing = hashes - {matching[i] for i in selected}
+         if missing:
+-            raise LibraryError(f"{len(missing)} requested compute code hashes not found in the pipeline library")
++            kind = "compute" if a.compute_hashes else "graphics"
++            raise LibraryError(f"{len(missing)} requested {kind} code hashes not found in the pipeline library")
++        if a.graphics_hashes:
++            matched = set(selected)
++            related = set()
++            for record in lib["graphics"]:
++                programs_in_record = {part["program"] for stage, part in record["stages"].items() if stage in want}
++                if programs_in_record & matched:
++                    related.update(programs_in_record)
++            selected = sorted(related)
+     carve_errors = []
+     sources = carve_digests(a.carve, errors=carve_errors) if a.carve else None
+ 

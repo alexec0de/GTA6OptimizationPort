@@ -1,0 +1,19 @@
+diff --git a/runtime/shims/d3d12_vulkan_device.cpp b/runtime/shims/d3d12_vulkan_device.cpp
+index a743344..58dedf8 100644
+--- a/runtime/shims/d3d12_vulkan_device.cpp
++++ b/runtime/shims/d3d12_vulkan_device.cpp
+@@ -3380,6 +3380,14 @@ struct DeviceState {
+         }
+         for (std::size_t at = offset & ~std::size_t(kDescriptorSize - 1); at + kDescriptorSize <= end;
+              at += kDescriptorSize) {
++            // Most copied heap pages are unchanged. Compare a whole page before walking its slots.
++            constexpr std::size_t page_bytes = 4096;
++            static_assert(page_bytes % kDescriptorSize == 0);
++            if (at % page_bytes == 0 && end - at >= page_bytes &&
++                !std::memcmp(heap.previous + at, heap.input + at, page_bytes)) {
++                at += page_bytes - kDescriptorSize;
++                continue;
++            }
+             const std::size_t slot = at / kDescriptorSize;
+             if (!std::memcmp(heap.previous + at, heap.input + at, kDescriptorSize)) continue;
+             std::memcpy(heap.previous + at, heap.input + at, kDescriptorSize);

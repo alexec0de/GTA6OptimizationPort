@@ -1,0 +1,61 @@
+diff --git a/runtime/shims/d3d12_com.cpp b/runtime/shims/d3d12_com.cpp
+index 8ede678..8e46046 100644
+--- a/runtime/shims/d3d12_com.cpp
++++ b/runtime/shims/d3d12_com.cpp
+@@ -253,6 +253,13 @@ public:
+     HRESULT STDMETHODCALLTYPE Close() override {
+         constexpr auto method = "ID3D12GraphicsCommandList::Close";
+         if (list_.queries_open()) invalid_ = true;
++        if (ui_trace_draws_) {
++            static std::atomic<unsigned> closes{0};
++            const unsigned n = ++closes;
++            if (n <= 8 || n % 300 == 0)
++                std::fprintf(stderr, "[rt] UI command list %p close: %u Scaleform draws, %u missing dispatches, invalid=%d\n",
++                             static_cast<void*>(this), ui_trace_draws_, ui_missing_dispatches_, int(invalid_));
++        }
+         if (!list_.close()) return d3d12_trace::result(method, E_FAIL);
+         stop_recording();
+         return d3d12_trace::result(method, invalid_ ? E_INVALIDARG : S_OK);
+@@ -269,6 +276,7 @@ public:
+         if (!list_.reset()) return d3d12_trace::result(method, E_FAIL);  // D3D12 resets only closed lists
+         record_into(command_allocator);
+         invalid_ = false;
++        ui_trace_draws_ = ui_missing_dispatches_ = 0;
+         calls_.clear();
+         tables_.clear();
+         directly_indexed_ = false;
+@@ -1563,6 +1571,7 @@ private:
+     CommandAllocator* allocator_ = nullptr;  // referenced while the list is open
+     leonida::CommandList list_;
+     bool invalid_ = false;
++    unsigned ui_trace_draws_ = 0, ui_missing_dispatches_ = 0;
+     UINT front_stencil_ref_ = 0;
+     UINT back_stencil_ref_ = 0;
+     RootState compute_;
+@@ -1871,7 +1880,15 @@ private:
+ 
+     void record_dispatch(UINT x, UINT y, UINT z) {
+         if (!compute_pipeline_ && unregistered_pipeline_) return;  // a stub pipeline's dispatch: nothing to run
+-        if (!compute_pipeline_) return check(false);  // separate lines: the rejection log names which
++        if (!compute_pipeline_) {
++            ++ui_missing_dispatches_;
++            static const bool diagnostic_skip = [] {
++                const char* value = std::getenv("LEONIDA_PROBE_SKIP_MISSING_DISPATCH");
++                return value && std::strcmp(value, "1") == 0;
++            }();
++            if (diagnostic_skip) return;
++            return check(false);
++        }
+         if (!compute_.layout) return check(false);
+         static const bool probe = std::getenv("LEONIDA_COMPUTE_INPUTS") != nullptr;
+         if (probe) {
+@@ -1977,6 +1994,9 @@ private:
+         // No viewport (never set, or unbound with RSSetViewports(0)) or every bound viewport empty: D3D12 rasterizes
+         // nothing, and Vulkan forbids a 0x0 viewport, so the draw is not recorded.
+         // LOCAL DIAGNOSTIC: the state each draw is recorded with
++        static const bool trace_ui = std::getenv("LEONIDA_TRACE_UI_TABLE") != nullptr;
++        if (trace_ui && leonida::fsdraw::pipeline(graphics_pipeline_).find("ps %FVertexCxformEAlpha_") != std::string::npos)
++            ++ui_trace_draws_;
+         if (leonida::local_diagnostics()) {
+             static std::atomic<std::uint64_t> draws{0}, skipped{0};
+             const bool skip = !any_nonempty_viewport();

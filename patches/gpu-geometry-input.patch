@@ -1,0 +1,47 @@
+--- a/runtime/shims/d3d12_vulkan_device.cpp
++++ b/runtime/shims/d3d12_vulkan_device.cpp
+@@ -15151,9 +15151,13 @@
+         desc.SampleDesc.Count = 1;
+         desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+         ID3D12Resource* made = nullptr;
++        static const bool copy_geometry_inputs = [] {
++            char value[2]{};
++            return GetEnvironmentVariableA("GTA6_GPU_COPY_GEOMETRY", value, sizeof(value)) == 1 && value[0] == '1';
++        }();
+         const HRESULT hr = create_at_host_address(reinterpret_cast<void*>(static_cast<std::uintptr_t>(start)), desc,
+                                                   0xFFFFFFFFu, __uuidof(ID3D12Resource),
+-                                                  reinterpret_cast<void**>(&made), nullptr);
++                                                  reinterpret_cast<void**>(&made), nullptr, copy_geometry_inputs);
+         if (FAILED(hr) || !made) {
+             log_once("a buffer over the title's memory for a vertex or index view could not be made; HRESULT", int(hr));
+             return;
+@@ -15173,7 +15177,7 @@
+     std::uint64_t title_buffer_bytes_ = 0;
+ 
+     HRESULT create_at_host_address(void* address, const D3D12_RESOURCE_DESC& desc, std::uint32_t layout, REFIID riid,
+-                                   void** out, const D3D12_CLEAR_VALUE* clear) {
++                                   void** out, const D3D12_CLEAR_VALUE* clear, bool copy_geometry_inputs = false) {
+         constexpr auto method = "Xbox CreatePlacedResourceX (device slot 133)";
+         if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+             // A texture cannot be placed on the title's pages (the PC GPU does not sample the console layout): it gets
+@@ -15270,7 +15274,9 @@
+         heap.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
+         auto* resource = new Resource(state_, desc, heap, D3D12_HEAP_FLAG_NONE);
+         resource->attach_device(identity());
+-        const HRESULT hr = resource->create_host_buffer(address);
++        // Streamed input pages can be remapped by XMem after this resource is created.
++        // Refresh the shadow through the current CPU mapping on each submission.
++        const HRESULT hr = copy_geometry_inputs ? E_NOTIMPL : resource->create_host_buffer(address);
+         if (hr == E_INVALIDARG) {
+             resource->Release();
+             return d3d12_trace::result(method, hr);
+@@ -15285,6 +15291,9 @@
+             resource = new Resource(state_, desc, heap, D3D12_HEAP_FLAG_NONE);
+             resource->attach_device(identity());
+             const HRESULT shadow = resource->create_shadow_buffer(address);
++            if (SUCCEEDED(shadow) && copy_geometry_inputs)
++                std::fprintf(stderr, "[rt] GPU geometry shadow: %p, %llu bytes\n", address,
++                             static_cast<unsigned long long>(desc.Width));
+             if (SUCCEEDED(shadow)) {
+                 log_once("a title-placed buffer (device slot 133) could not import its pages, so it is a shadow "
+                          "copied from them before every submission; HRESULT",

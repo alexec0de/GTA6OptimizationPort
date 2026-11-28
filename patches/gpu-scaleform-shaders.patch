@@ -1,0 +1,38 @@
+--- a/runtime/src/shader_library.h
++++ b/runtime/src/shader_library.h
+@@ -16,6 +16,7 @@
+ #include <bit>
+ #include <cerrno>
+ #include <cstdint>
++#include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+ #include <filesystem>
+@@ -1086,6 +1087,27 @@
+ 
+     // The module's words, or empty when <dir>/<name>.spv is missing or not SPIR-V.
+     std::vector<std::uint32_t> spirv(const ShaderEntry& entry) const {
++        static const char* const menu_dir = std::getenv("GTA6_GPU_MENU_SHADERS");
++        if (menu_dir && *menu_dir && std::string_view(menu_dir) != "0") {
++            auto load_menu = [](const char* name) {
++                const auto path = std::filesystem::path(menu_dir) / name;
++                std::ifstream file(path, std::ios::binary | std::ios::ate);
++                auto words = read_spirv_words(file, file.tellg());
++                std::fprintf(stderr, "[rt] GPU menu shader %s: %zu words\n", name, words.size());
++                return words;
++            };
++            if (entry.name == "%VVertexCxformEAlpha_dc4780ad_Wrapped") {
++                static const auto single = load_menu("single.spv");
++                if (!single.empty()) return single;
++            } else if (entry.name == "_VBatchVertexCxformEAlpha_bc8bd7de_Wrapped") {
++                static const auto batch = load_menu("batch.spv");
++                if (!batch.empty()) return batch;
++            } else if (entry.name == "%FVertexCxformEAlpha_dc4780ad_Wrapped" ||
++                       entry.name == "%FVertexCxformEAlpha_bc8bd7de_Wrapped") {
++                static const auto color = load_menu("color.spv");
++                if (!color.empty()) return color;
++            }
++        }
+         auto path = dir_;
+         path += "/" + entry.name + ".spv";
+         std::ifstream file(path, std::ios::binary | std::ios::ate);

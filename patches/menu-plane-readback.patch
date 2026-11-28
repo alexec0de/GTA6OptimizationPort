@@ -1,0 +1,86 @@
+--- a/runtime/src/present_dump.h
++++ b/runtime/src/present_dump.h
+@@ -229,6 +229,12 @@
+     }
+ 
+ private:
++public:
++    const std::filesystem::path* menu_directory() const {
++        return marker_.empty() ? nullptr : &dir_;
++    }
++
++private:
+     static void bad_value() {
+         static std::once_flag once;
+         std::call_once(once, [] {
+--- a/runtime/src/vulkan_present.h
++++ b/runtime/src/vulkan_present.h
+@@ -474,6 +474,30 @@
+         last_tore_ = false;
+         probe_path(binding, source, planes);  // LOCAL DIAGNOSTIC
+         if (!ok_) return VK_ERROR_INITIALIZATION_FAILED;
++        if (const auto* dir = dump_.menu_directory(); dir && dump_.due(presented_) && !menu_inputs_sampled_) {
++            menu_inputs_sampled_ = true;
++            const auto frame = presented_ + 1;
++            std::fprintf(stderr, "[rt] menu frame %llu: %u presentation planes before composition\n",
++                         static_cast<unsigned long long>(frame), planes ? planes->count : unsigned(binding != nullptr));
++            if (planes) {
++                for (unsigned i = 0; i < planes->count; ++i)
++                    probe_read_source(planes->plane[i].source, frame, "before compose", i ? "overlay" : "scene", dir);
++            } else if (binding) {
++                probe_read_source(source, frame, "before blit", "scene", dir);
++            }
++            auto& ui = fsdraw::state();
++            const auto target = ui.scaleform_target.load();
++            ResourceId input{};
++            {
++                std::lock_guard lock(ui.mutex);
++                const auto it = ui.ui_images.find(ui.ui_texture_address.load());
++                if (it != ui.ui_images.end()) input = it->second;
++            }
++            std::fprintf(stderr, "[rt] menu frame: last Scaleform target 0x%llx, UI input 0x%llx\n",
++                         static_cast<unsigned long long>(target), static_cast<unsigned long long>(input));
++            if (target) probe_read_source(target, frame, "last Scaleform draw", "scaleform", dir);
++            if (input && input != target) probe_read_source(input, frame, "UI shader input", "ui-input", dir);
++        }
+         if (surface_lost_) {  // the window's display went away under a presented swapchain
+             // Try to make a new surface for the same window (the hwnd is retained by the factory's callback).
+             // Until that succeeds, vkd3d's precedent keeps rendering to nothing: the frame is not shown, but
+@@ -804,7 +828,8 @@
+     }
+ 
+     // Copies mip 0, layer 0 of `id` to host memory on the presenter's queue (waited for), logs and writes it.
+-    void probe_read_source(ResourceId id, std::uint64_t number, const char* path, const char* prefix = "source") {
++    void probe_read_source(ResourceId id, std::uint64_t number, const char* path, const char* prefix = "source",
++                           const std::filesystem::path* output_dir = nullptr) {
+         const bool is_source = std::strcmp(prefix, "source") == 0;
+         auto& vk = context_.vk;
+         const VkDevice device = context_.device();
+@@ -993,7 +1018,7 @@
+                      prefix, static_cast<unsigned long long>(number), sum[0] * scale, sum[1] * scale, sum[2] * scale, peak,
+                      nonzero, texels, raw_nonzero, static_cast<unsigned long long>(size),
+                      decoded ? "" : " (format not decoded)");
+-        std::string dir = capture_dir_;
++        std::string dir = output_dir ? output_dir->string() : capture_dir_;
+         if (dir.back() != '/' && dir.back() != '\\') dir += '/';
+         if (decoded && (is_source || nonzero)) {
+             char name[64];
+@@ -1834,6 +1859,7 @@
+     ResourceId splash_source_{};
+     bool splash_capture_only_ = false;
+     bool capture_ = false;
++    bool menu_inputs_sampled_ = false;
+     present_dump::PresentDump dump_;
+     bool dump_pq_ = false;
+     VkBuffer capture_buffer_ = VK_NULL_HANDLE;
+--- a/runtime/shims/d3d12_vulkan_device.cpp
++++ b/runtime/shims/d3d12_vulkan_device.cpp
+@@ -9084,6 +9084,8 @@
+                           int(desc.RasterizerState.CullMode), int(desc.RasterizerState.FillMode),
+                           int(desc.PrimitiveTopologyType), desc.SampleDesc.Count);
+             leonida::fsdraw::note_pipeline(id(), text);
++        } else if (stages[2].entry && std::getenv("LEONIDA_TRACE_UI_TABLE")) {
++            leonida::fsdraw::note_pipeline(id(), std::string("ps ") + stages[2].entry->name);
+         }
+         if (device_.info.device_checkpoints) {
+             leonida::CheckpointShaders shaders{};

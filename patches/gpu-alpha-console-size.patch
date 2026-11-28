@@ -1,0 +1,59 @@
+--- a/runtime/shims/d3d12_xs_alloc_size.h
++++ b/runtime/shims/d3d12_xs_alloc_size.h
+@@ -216,7 +216,8 @@
+ // descriptions laid out in that way.
+ template <class PcOne>
+ bool console_placement(const D3D12_RESOURCE_DESC* descs, UINT count, PcOne pc_one,
+-                       D3D12_RESOURCE_ALLOCATION_INFO& total, D3D12_RESOURCE_ALLOCATION_INFO1* each) {
++                       D3D12_RESOURCE_ALLOCATION_INFO& total, D3D12_RESOURCE_ALLOCATION_INFO1* each,
++                       bool guest_alpha_size = false) {
+     if (!descs) return false;
+     bool any_target = false;
+     for (UINT i = 0; i < count && !any_target; ++i) {
+@@ -242,7 +243,10 @@
+                 one.Alignment = xg_alignment;
+             }
+             const UINT64 console = console_render_target_size(descs[i]);
+-            if (console > size) {
++            // The legacy GPU stores A8 in a separately allocated RGBA8 image. Only
++            // the guest's single-channel tiles occupy the console allocator's pool.
++            if (console > size || (guest_alpha_size && descs[i].Format == DXGI_FORMAT_A8_UNORM &&
++                                   console && console < size)) {
+                 size = align_up_saturating(console, one.Alignment);
+                 grows = true;
+             }
+--- a/runtime/shims/d3d12_xs_device.cpp
++++ b/runtime/shims/d3d12_xs_device.cpp
+@@ -6110,7 +6110,11 @@
+                              const std::function<D3D12_RESOURCE_ALLOCATION_INFO(UINT)>& pc_one, unsigned slot) {
+     if (info.SizeInBytes == UINT64_MAX) return;
+     D3D12_RESOURCE_ALLOCATION_INFO console{};
+-    if (!console_placement(descs, count, pc_one, console, each)) return;
++    static const bool guest_alpha_size = [] {
++        char value[2] = {};
++        return GetEnvironmentVariableA("GTA6_GPU_ALPHA_TARGET", value, sizeof(value)) == 1 && value[0] == '1';
++    }();
++    if (!console_placement(descs, count, pc_one, console, each, guest_alpha_size)) return;
+     static std::atomic<bool> logged{false};
+     if (!logged.exchange(true, std::memory_order_relaxed))
+         std::fprintf(stderr,
+@@ -6119,12 +6123,14 @@
+                      slot, static_cast<unsigned long long>(console.SizeInBytes),
+                      static_cast<unsigned long long>(info.SizeInBytes), static_cast<unsigned>(count));
+     // A list with a depth-stencil target may come out smaller than the PC answer (console_depth_stencil_size).
+-    bool depth = false;
+-    for (UINT i = 0; descs && i < count && !depth; ++i) {
++    bool guest_layout = false;
++    for (UINT i = 0; descs && i < count && !guest_layout; ++i) {
+         UINT64 xg_size = 0, xg_alignment = 0;
+-        depth = console_depth_stencil_size(descs[i]) != 0 || console_texture_layout(descs[i], xg_size, xg_alignment);
+-    }
+-    if (depth || console.SizeInBytes >= info.SizeInBytes) info = console;
++        guest_layout = console_depth_stencil_size(descs[i]) != 0 ||
++                       console_texture_layout(descs[i], xg_size, xg_alignment) ||
++                       (guest_alpha_size && descs[i].Format == DXGI_FORMAT_A8_UNORM && console_render_target_size(descs[i]));
++    }
++    if (guest_layout || console.SizeInBytes >= info.SizeInBytes) info = console;
+ }
+ 
+ void* WINAPI proxy_get_resource_allocation_info(std::uint64_t a0, std::uint64_t a1, std::uint64_t visible_mask,

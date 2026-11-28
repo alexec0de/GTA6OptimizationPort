@@ -1,0 +1,108 @@
+--- a/runtime/shims/d3d12_xs_device.cpp
++++ b/runtime/shims/d3d12_xs_device.cpp
+@@ -33,6 +33,7 @@
+ #include "d3d12_xs_placed_depth.h"
+ #include "d3d12_trace.h"
+ #include "../src/native_pso.h"
++#include "d3d12_xs_native_pso.h"
+ #include "xmem.h"  // rt::xmem::copy_page_mappings_fn for queue slot 31
+ #include "d3d12_xs_alloc_size.h"
+ #include "d3d12_xs_desc_clean.h"
+@@ -5016,14 +5017,26 @@
+     }
+ 
+     // 2. Defensively decode input layout from the pipeline blob (+0x18 / +0x20).
++    std::optional<leonida::native_pso::FixedState> decoded;
+     std::vector<XboxPipelineInputElement> parsed_inputs;
+     if (xbox_desc->pipeline_blob && xbox_desc->pipeline_blob_size) {
+         if (xbox_desc->pipeline_blob_size > leonida::kFspxPartLimit) return E_INVALIDARG;
+-        parse_xbox_pipeline_blob_input_layout_impl(
+-            xbox_desc->pipeline_blob, static_cast<std::size_t>(xbox_desc->pipeline_blob_size), parsed_inputs);
++        decoded = leonida::native_pso::decode_state_b({
++            static_cast<const std::uint8_t*>(xbox_desc->pipeline_blob),
++            static_cast<std::size_t>(xbox_desc->pipeline_blob_size)});
++        if (!decoded)
++            parse_xbox_pipeline_blob_input_layout_impl(
++                xbox_desc->pipeline_blob, static_cast<std::size_t>(xbox_desc->pipeline_blob_size), parsed_inputs);
+     }
+     std::vector<D3D12_INPUT_ELEMENT_DESC> input_descs;
+-    input_descs.reserve(parsed_inputs.size());
++    if (decoded) {
++        for (const auto& e : decoded->elements) {
++            input_descs.push_back({e.name.c_str(), e.semantic_index, static_cast<DXGI_FORMAT>(e.format),
++                                   e.input_slot, e.aligned_byte_offset,
++                                   static_cast<D3D12_INPUT_CLASSIFICATION>(e.classification), e.step_rate});
++        }
++    }
++    input_descs.reserve(std::max(input_descs.size(), parsed_inputs.size()));
+     for (const auto& elem : parsed_inputs) {
+         D3D12_INPUT_ELEMENT_DESC d{};
+         d.SemanticName = elem.semantic_name.c_str();
+@@ -5134,6 +5147,18 @@
+     pc_desc.NodeMask = 0;
+     pc_desc.CachedPSO = {nullptr, 0};
+     pc_desc.Flags = D3D12_PIPELINE_STATE_FLAG_NONE;
++
++    if (decoded) {
++        if (xbox_desc->state_blob && xbox_desc->state_blob_size) {
++            const std::span<const std::uint8_t> state{
++                static_cast<const std::uint8_t*>(xbox_desc->state_blob),
++                static_cast<std::size_t>(xbox_desc->state_blob_size)};
++            decoded->blend = leonida::native_pso::decode_state_a_blend(state);
++            decoded->depth_raster = leonida::native_pso::decode_state_a_depth_raster(state);
++        }
++        std::fill(std::begin(pc_desc.RTVFormats), std::end(pc_desc.RTVFormats), DXGI_FORMAT_UNKNOWN);
++        native_pipeline_detail::fill_fixed_state(*decoded, pc_desc);
++    }
+ 
+     const HRESULT hr = self->real->CreateGraphicsPipelineState(&pc_desc, *riid, out);
+     if (FAILED(hr)) {
+--- a/runtime/src/present_dump.h
++++ b/runtime/src/present_dump.h
+@@ -182,14 +182,25 @@
+             }
+             dir_ = std::filesystem::absolute(value);
+             std::filesystem::create_directories(dir_);
++#ifdef _WIN32
++            if (const auto* marker = _wgetenv(L"GTA6_MENU_FRAME_MARKER"); marker && *marker) marker_ = marker;
++#endif
+             interval_ = interval;
+         } catch (const std::exception&) { bad_value(); }
+     }
+ 
+     bool enabled() const { return interval_ != 0; }
+-    bool due(std::uint64_t frames_shown) const {
++    bool due(std::uint64_t frames_shown) {
+         const auto n = interval_.load();
+-        return n && frames_shown % n == 0;
++        if (!n || frames_shown % n) return false;
++        if (marker_.empty()) return true;
++        // The presenter asks twice about one frame, before and after submitting it.
++        if (last_checked_ != frames_shown) {
++            last_checked_ = frames_shown;
++            std::error_code ec;
++            marked_ = std::filesystem::exists(marker_, ec);
++        }
++        return marked_;
+     }
+     void disable(const char* why) {
+         if (interval_.exchange(0)) std::fprintf(stderr, "[rt] present: %s; LEONIDA_PRESENT_DUMP disabled\n", why);
+@@ -213,6 +224,7 @@
+                 } catch (const std::exception&) {}
+                 disable("could not write the present dump");
+             });
++            if (!marker_.empty()) interval_.store(0);
+         } catch (const std::exception&) { disable("could not queue the present dump"); }
+     }
+ 
+@@ -248,7 +260,9 @@
+         return false;
+     }
+ 
+-    std::filesystem::path dir_;
++    std::filesystem::path dir_, marker_;
++    std::uint64_t last_checked_ = UINT64_MAX;
++    bool marked_ = false;
+     std::atomic<std::uint64_t> interval_{0};
+     std::jthread writer_;  // joined before the state it uses is destroyed
+ };

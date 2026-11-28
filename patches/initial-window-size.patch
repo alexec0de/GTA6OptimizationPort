@@ -1,0 +1,70 @@
+diff --git a/runtime/shims/lifecycle.cpp b/runtime/shims/lifecycle.cpp
+index 0e28be8..f8ff0a9 100644
+--- a/runtime/shims/lifecycle.cpp
++++ b/runtime/shims/lifecycle.cpp
+@@ -25,12 +25,14 @@
+ #include <chrono>
+ #include <cstdint>
+ #include <cstdio>
++#include <cstdlib>
+ #include <mutex>
+ #include <thread>
+ #include <utility>
+ #include <vector>
+ 
+ #include "lifecycle.h"
++#include "gameinput.h"
+ #include "shims.h"
+ 
+ namespace rt::lifecycle {
+@@ -121,6 +123,12 @@ LRESULT CALLBACK lifecycle_wnd_proc(HWND hwnd, UINT message, WPARAM wparam, LPAR
+         trigger_suspend_and_exit();
+         return 0;
+     }
++    // Ignore autorepeat; a short foreground press must survive a slow GameInput poll.
++    if (message == WM_KEYDOWN && !(lparam & (1L << 30)) && GetForegroundWindow() == hwnd &&
++        (wparam == VK_RETURN || wparam == VK_BACK || wparam == VK_F2 || wparam == 'Y' ||
++         (wparam >= VK_LEFT && wparam <= VK_DOWN)))
++        rt::menu_keys::expiry[wparam].store(GetTickCount64() + 350, std::memory_order_relaxed);
++    if (message == WM_KILLFOCUS || message == WM_NCDESTROY) rt::menu_keys::clear();
+     const HANDLE prop = GetPropW(hwnd, kTitleProcProp);
+     if (message == WM_NCDESTROY) {
+         RemovePropW(hwnd, kTitleProcProp);
+@@ -142,12 +150,22 @@ void install_window_hook(HWND hwnd) {
+ 
+ // Before CreateWindowEx: a candidate is a top-level, non-child, non-tool window. Returns whether it is one, and fits
+ // it only when it is the first candidate (no title window claimed yet).
+-bool prepare_title_window(HWND parent, DWORD style, DWORD ex_style, int& x, int& y, int& width, int& height) {
++bool prepare_title_window(HWND parent, DWORD& style, DWORD ex_style, int& x, int& y, int& width, int& height) {
+     if (parent != nullptr || (style & WS_CHILD) || (ex_style & WS_EX_TOOLWINDOW)) return false;
+     if (g_title_window.load() != nullptr) return true;
++    if (std::getenv("GTA6_EMBEDDED_INTRO")) style |= WS_CLIPCHILDREN;
+     RECT area{};
+     if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &area, 0)) return true;
+-    const auto [fitted_w, fitted_h] = fit_window_to_area(area, width, height);
++    // Choose the window size before the presenter snapshots its client area.
++    int requested_w = width, requested_h = height;
++    if (const char* size = std::getenv("LEONIDA_WINDOW"); size && width > 0 && height > 0) {
++        int w = 0, h = 0;
++        if (std::sscanf(size, "%dx%d", &w, &h) == 2 && w > 0 && h > 0) {
++            requested_w = w;
++            requested_h = h;
++        }
++    }
++    const auto [fitted_w, fitted_h] = fit_window_to_area(area, requested_w, requested_h);
+     if (fitted_w == width && fitted_h == height) return true;
+     std::fprintf(stderr, "[rt] lifecycle: fitted oversized title window %dx%d -> %dx%d\n", width, height, fitted_w,
+                  fitted_h);
+@@ -162,7 +180,11 @@ bool prepare_title_window(HWND parent, DWORD style, DWORD ex_style, int& x, int&
+ void adopt_title_window(HWND hwnd, bool candidate) {
+     if (!hwnd || !candidate) return;
+     HWND expected = nullptr;
+-    if (g_title_window.compare_exchange_strong(expected, hwnd)) install_window_hook(hwnd);
++    if (g_title_window.compare_exchange_strong(expected, hwnd)) {
++        install_window_hook(hwnd);
++        if (const wchar_t* caption = _wgetenv(L"GTA6_WINDOW_TITLE"); caption && *caption)
++            SetWindowTextW(hwnd, caption);
++    }
+ }
+ 
+ ULONG WINAPI register_app_state_change(AppStateRoutine routine, PVOID context, PVOID* registration) {

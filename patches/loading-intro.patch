@@ -1,0 +1,157 @@
+diff --git a/runtime/test/bink_play.cpp b/runtime/test/bink_play.cpp
+index 1682efe..4d9abc3 100644
+--- a/runtime/test/bink_play.cpp
++++ b/runtime/test/bink_play.cpp
+@@ -44,10 +44,30 @@ namespace {
+ 
+ // A windowed run is often started by double-click, where a console line vanishes with its window: say it in a box.
+ bool g_windowed = false;
++bool loading_intro = false;
++bool waiting_for_menu = false;
++
++struct GameWindow {
++    DWORD pid;
++    HWND hwnd = nullptr;
++};
++
++BOOL CALLBACK find_game_window(HWND hwnd, LPARAM param) {
++    auto& game = *reinterpret_cast<GameWindow*>(param);
++    DWORD pid = 0;
++    GetWindowThreadProcessId(hwnd, &pid);
++    wchar_t class_name[64]{};
++    if (pid == game.pid && IsWindowVisible(hwnd) && GetClassNameW(hwnd, class_name, 64) &&
++        std::wstring(class_name) == L"sgaWindowClass") {
++        game.hwnd = hwnd;
++        return FALSE;
++    }
++    return TRUE;
++}
+ 
+ [[noreturn]] void fatal(const std::string& what) {
+     std::fprintf(stderr, "FAIL %s\n", what.c_str());
+-    if (g_windowed) MessageBoxA(nullptr, what.c_str(), "bink_play", MB_OK | MB_ICONERROR);
++    if (g_windowed && !loading_intro) MessageBoxA(nullptr, what.c_str(), "bink_play", MB_OK | MB_ICONERROR);
+     std::exit(1);
+ }
+ 
+@@ -147,6 +167,14 @@ void paint(HWND hwnd) {
+     RECT rc;
+     GetClientRect(hwnd, &rc);
+     const int cw = rc.right - rc.left, ch = rc.bottom - rc.top;
++    if (waiting_for_menu) {
++        FillRect(dc, &rc, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
++        SetBkMode(dc, TRANSPARENT);
++        SetTextColor(dc, RGB(235, 235, 235));
++        DrawTextW(dc, L"Загрузка GTA VI…", -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
++        EndPaint(hwnd, &ps);
++        return;
++    }
+     const Player& p = *g_player;
+     // Fit the frame in the client area, keeping its aspect ratio, and black out the bars.
+     int w = cw, h = (int)((int64_t)cw * p.header.height / p.header.width);
+@@ -327,6 +355,9 @@ int main(int argc, char** argv) {
+             return 2;
+         }
+     }
++    const auto done_path = std::filesystem::path(_wgetenv(L"GTA6_INTRO_DONE") ? _wgetenv(L"GTA6_INTRO_DONE") : L"");
++    loading_intro = !done_path.empty() && !headless;
++    GameWindow game_window{std::strtoul(env("GTA6_INTRO_GAME_PID").c_str(), nullptr, 10)};
+     g_windowed = !headless;
+     // CTest's headless smoke run gives no movie: that is a skip, not a request for the default one.
+     if (movie_arg.empty() && headless) {
+@@ -429,13 +460,27 @@ int main(int argc, char** argv) {
+         wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+         wc.lpszClassName = L"LeonidaBinkPlay";
+         RegisterClassW(&wc);
+-        // Start at up to 1280 wide (or the movie's size if smaller), the movie's aspect ratio.
+-        const int start_w = (int)std::min<uint32_t>(h.width, 1280);
+-        RECT r{0, 0, start_w, (int)((int64_t)start_w * h.height / h.width)};
+-        AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
+-        HWND hwnd = CreateWindowW(wc.lpszClassName, L"bink_play", WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT,
+-                                  CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, nullptr, nullptr, wc.hInstance,
+-                                  nullptr);
++        HWND hwnd = nullptr;
++        if (loading_intro) {
++            while (!game_window.hwnd && !std::filesystem::exists(done_path, ec)) {
++                EnumWindows(find_game_window, reinterpret_cast<LPARAM>(&game_window));
++                if (!game_window.hwnd) std::this_thread::sleep_for(std::chrono::milliseconds(50));
++            }
++            if (!game_window.hwnd) {
++                api.close(player.bink);
++                return 0;
++            }
++            RECT client{};
++            GetClientRect(game_window.hwnd, &client);
++            hwnd = CreateWindowExW(WS_EX_NOPARENTNOTIFY, wc.lpszClassName, L"", WS_CHILD | WS_VISIBLE,
++                                   0, 0, client.right, client.bottom, game_window.hwnd, nullptr, wc.hInstance, nullptr);
++        } else {
++            const int w = (int)std::min<uint32_t>(h.width, 1280);
++            RECT r{0, 0, w, (int)((int64_t)w * h.height / h.width)};
++            AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
++            hwnd = CreateWindowW(wc.lpszClassName, L"bink_play", WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT,
++                                 CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, nullptr, nullptr, wc.hInstance, nullptr);
++        }
+         if (!hwnd) fatal("CreateWindow failed");
+         const std::wstring name = movie.filename().wstring() + (offset ? L"@" + std::to_wstring(offset) : L"");
+ 
+@@ -443,13 +488,32 @@ int main(int argc, char** argv) {
+         auto rate_start = clock::now();
+         uint32_t rate_frames = 0, shown = 1;
+         double rate = 0;
++        auto next_check = clock::now();
+         while (!player.quit) {
++            if (loading_intro && clock::now() >= next_check) {
++                next_check = clock::now() + std::chrono::milliseconds(250);
++                if (std::filesystem::exists(done_path, ec)) break;
++                if (!IsWindow(game_window.hwnd)) break;
++                if (GetForegroundWindow() == game_window.hwnd && (GetAsyncKeyState(VK_ESCAPE) & 0x8000)) break;
++                RECT host{}, child{};
++                GetClientRect(game_window.hwnd, &host);
++                GetClientRect(hwnd, &child);
++                if (host.right != child.right || host.bottom != child.bottom)
++                    SetWindowPos(hwnd, nullptr, 0, 0, host.right, host.bottom, SWP_NOZORDER | SWP_NOACTIVATE);
++            }
+             MSG msg;
+             while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                 TranslateMessage(&msg);
+                 DispatchMessageW(&msg);
+             }
+             if (player.quit) break;
++            if (waiting_for_menu) {
++                // Software Vulkan can refresh the parent's surface even while this child is visible.
++                InvalidateRect(hwnd, nullptr, FALSE);
++                UpdateWindow(hwnd);
++                MsgWaitForMultipleObjects(0, nullptr, FALSE, 40, QS_ALLINPUT);
++                continue;
++            }
+             if (player.seek_pending) {
+                 player.seek_pending = false;
+                 player.go_to(player.seek_to);
+@@ -457,11 +521,17 @@ int main(int argc, char** argv) {
+                 due = clock::now() + frame_time;
+             }
+             if (player.paused || clock::now() < due) {
+-                set_title(hwnd, player, name, rate);
++                if (!loading_intro) set_title(hwnd, player, name, rate);
+                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                 continue;
+             }
+             if (player.index + 1 >= h.frames || (max_frames > 0 && shown >= last)) {
++                if (loading_intro) {
++                    waiting_for_menu = true;
++                    SetWindowTextW(hwnd, L"GTA VI");
++                    InvalidateRect(hwnd, nullptr, FALSE);
++                    continue;
++                }
+                 if (!player.loop) break;
+                 player.go_to(0);
+             } else {
+@@ -479,7 +549,7 @@ int main(int argc, char** argv) {
+                 rate_frames = 0;
+                 rate_start = clock::now();
+             }
+-            set_title(hwnd, player, name, rate);
++            if (!loading_intro) set_title(hwnd, player, name, rate);
+             // Hold the movie's frame rate; when decoding falls behind, don't try to catch up in a burst.
+             due += std::chrono::duration_cast<clock::duration>(frame_time);
+             if (clock::now() > due + std::chrono::duration_cast<clock::duration>(frame_time * 4)) due = clock::now();

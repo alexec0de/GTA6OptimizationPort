@@ -1,0 +1,43 @@
+diff --git a/runtime/src/pe_loader.cpp b/runtime/src/pe_loader.cpp
+index 3558cff..3dda031 100644
+--- a/runtime/src/pe_loader.cpp
++++ b/runtime/src/pe_loader.cpp
+@@ -2181,8 +2181,38 @@ void Loader::bind_imports(Module& m) {
+     }
+ }
+ 
++// Xbox 1.0.2.1 writes back each of three mapped video planes, one cache line at a time.
++static void adapt_video_writeback(Module& m, const IMAGE_NT_HEADERS64* nt) {
++    if (m.narrow_key != "game_scarlett_master.exe") return;
++    int regs[4]{};
++    __cpuid(regs, 0);
++    if (regs[0] < 7) return;
++    __cpuidex(regs, 7, 0);
++    if ((regs[1] & (1 << 24)) || !(regs[1] & (1 << 23))) return;
++
++    constexpr unsigned sites[] = {0x532f1b0, 0x532f1f0, 0x532f230};
++    constexpr uint8_t loop[] = {0x66,0x0f,0xae,0x30,0x48,0x83,0xc0,0x40,0x48,0x39,0xc8,0x76,0xf3};
++    const auto* sections = IMAGE_FIRST_SECTION(nt);
++    for (auto rva : sites) {
++        if (rva + sizeof(loop) > m.size) return;
++        bool code = false;
++        for (unsigned i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
++            const auto& sec = sections[i];
++            if ((sec.Characteristics & IMAGE_SCN_MEM_EXECUTE) && rva >= sec.VirtualAddress &&
++                rva - sec.VirtualAddress + sizeof(loop) <= std::min(sec.Misc.VirtualSize, sec.SizeOfRawData))
++                code = true;
++        }
++        if (!code || std::memcmp(m.base + rva, loop, sizeof(loop)) != 0) return;
++    }
++    // CLFLUSHOPT [rax] also writes the dirty line back; it additionally evicts it.
++    // Preserve the loop bounds, cache-line stride and the caller's fences.
++    for (auto rva : sites) m.base[rva + 3] = 0x38;
++    std::fprintf(stderr, "[rt] cpu: three video writeback loops use native CLFLUSHOPT\n");
++}
++
+ void Loader::protect_sections(Module& m) {
+     auto* nt = at<IMAGE_NT_HEADERS64>(m.base, reinterpret_cast<IMAGE_DOS_HEADER*>(m.base)->e_lfanew);
++    adapt_video_writeback(m, nt);
+     DWORD old;
+     // On a CPU without CLZERO, the image's CLZERO loops run from stubs instead of taking a #UD per cache line
+     // (clzero_patch.h). The sections are still writable here, and none of the image's code has run.
