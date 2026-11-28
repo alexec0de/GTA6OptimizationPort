@@ -1,0 +1,17 @@
+--- a/runtime/shims/xmem.cpp
++++ b/runtime/shims/xmem.cpp
+@@ -778,6 +778,14 @@
+     drain_fault_notes();
+     note_attributes("XMemVirtualAlloc", attributes, size, _ReturnAddress());
+     void* result = xmem_virtual_alloc(address, size, allocation_type, attributes, protect, _ReturnAddress());
++    const DWORD allocation_error = GetLastError();
++    static std::atomic<unsigned> startup_allocations{0};
++    if (!result || startup_allocations.fetch_add(1, std::memory_order_relaxed) < 16) {
++        std::fprintf(stderr, "[rt] xmem result: bytes %llu type 0x%lx address %p error %lu\n",
++                     static_cast<unsigned long long>(size), allocation_type, result,
++                     result ? 0ul : allocation_error);
++        SetLastError(allocation_error);
++    }
+     // Diagnostic: the title's large regions (windows and placeholders log their own), so a fault left to the title can
+     // be matched to the region it is in.
+     static std::atomic<int> shown{0};

@@ -21,6 +21,9 @@ if defined VK_ICD_FILENAMES goto :boot
 if exist "local\software-vulkan.txt" goto :low
 goto :boot
 :hardware
+if not defined LEONIDA_POOL_ZERO_PAGES set "LEONIDA_POOL_ZERO_PAGES=1"
+if not defined GTA6_GPU_MENU_MATRIX set "GTA6_GPU_MENU_MATRIX=1"
+if not defined LEONIDA_REFRESH_PER_FRAME set "LEONIDA_REFRESH_PER_FRAME=1"
 if not defined GTA6_GPU_COPY_GEOMETRY set "GTA6_GPU_COPY_GEOMETRY=1"
 if not defined LEONIDA_CACHED_GRAPHICS_RAM set "LEONIDA_CACHED_GRAPHICS_RAM=1"
 if not defined GTA6_GPU_MENU_SHADERS set "GTA6_GPU_MENU_SHADERS=%CD%\src\menu-shaders"

@@ -79,13 +79,23 @@ def native_ui_programs(builder, archive, containers, spirv, jobs, *, compute=Fal
         tool("shader_library.py", archive, "--compute-hashes" if compute else "--graphics-hashes", hashes, "--out", source,
              "--carve", containers, "--disasm", "--jobs", jobs)
     dest = spirv / ("fspx_compute" if compute else "fspx_gfx")
-    builder.translate(str(source / "disasm"), str(dest), jobs, emulate=True, fallbacks=("--assembler", "python"))
-    index = json.loads((dest / "index.json").read_bytes())
+    compiled = source / "spirv"
+    builder.translate(str(source / "disasm"), str(compiled), jobs, emulate=True, fallbacks=("--assembler", "python"))
+    index = json.loads((compiled / "index.json").read_bytes())
     expected = {Path(row["file"]).stem for row in json.loads((source / "index.json").read_bytes())}
     if set(index) != expected:
         raise ValueError(f"Incomplete translation of native pipeline stages in {dest}")
     if set(hashes.read_text().split()) - {row.get("fspx_code_sha256") for row in index.values()}:
         raise ValueError(f"Missing a requested UI shader in {dest}")
+    dest.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=dest) as staging:
+        for filename in [*(name + ".spv" for name in index), "index.json"]:
+            staged = Path(staging) / filename
+            staged.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(compiled / filename, staged)
+            (dest / filename).parent.mkdir(parents=True, exist_ok=True)
+            staged.replace(dest / filename)
+
 
 
 def translate_group(builder, containers, selected, group, jobs):
@@ -170,7 +180,8 @@ def main():
     trainer = ROOT / ".build/runtime/bcpack_history_train.exe"
     if not trainer.is_file():
         parser.error("run Build.cmd to build bcpack_history_train.exe")
-    tool("build_dstorage_history.py", game / "data/ttdb/ui", "--out", WORK / "frontend-bcpack/history.bcph",
+    tool("build_dstorage_history.py", game / "data/ttdb/ui",
+         "--extra-pool", game / "data/ttdb/graphics/ttdb_graphics.ttpf", "--out", WORK / "frontend-bcpack/history.bcph",
          "--if-needed", "--trainer", trainer)
     if args.software:
         (ROOT / "local/software-vulkan.txt").write_text(f"Mesa {MESA_RELEASE}\n", encoding="ascii")

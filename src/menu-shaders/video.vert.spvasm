@@ -1,0 +1,142 @@
+OpCapability Shader
+OpCapability Matrix
+OpCapability Int64
+OpCapability PhysicalStorageBufferAddresses
+OpExtension "SPV_KHR_physical_storage_buffer"
+OpMemoryModel PhysicalStorageBuffer64 GLSL450
+OpEntryPoint Vertex %main "main" %pc %inColor %inFactors %inPos %position %o0 %o1 %vertexID
+OpDecorate %vertexID BuiltIn VertexIndex
+OpDecorate %inColor Location 2
+OpDecorate %inFactors Location 1
+OpDecorate %inPos Location 0
+OpDecorate %position BuiltIn Position
+OpDecorate %o0 Location 0
+OpDecorate %o1 Location 1
+OpDecorate %registers ArrayStride 4
+OpDecorate %push Block
+OpMemberDecorate %push 0 Offset 0
+OpMemberDecorate %push 1 Offset 128
+OpMemberDecorate %push 2 Offset 132
+OpMemberDecorate %push 3 Offset 136
+OpMemberDecorate %push 4 Offset 140
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%uint = OpTypeInt 32 0
+%ulong = OpTypeInt 64 0
+%float = OpTypeFloat 32
+%v2 = OpTypeVector %float 2
+%v3 = OpTypeVector %float 3
+%v4 = OpTypeVector %float 4
+%u4 = OpTypeVector %uint 4
+%zero = OpConstant %uint 0
+%one = OpConstant %uint 1
+%two = OpConstant %uint 2
+%three = OpConstant %uint 3
+%eight = OpConstant %uint 8
+%sixteen = OpConstant %uint 16
+%count = OpConstant %uint 32
+%mask = OpConstant %uint 65535
+%strideMask = OpConstant %uint 16383
+%f0 = OpConstant %float 0
+%f1 = OpConstant %float 1
+%scale = OpConstant %float 1020
+%bias = OpConstant %float 0.1
+%lastReg = OpConstant %uint 31
+%screenTag = OpConstant %uint 1112100428
+%f2 = OpConstant %float 2
+%inputID = OpTypePointer Input %uint
+%vertexID = OpVariable %inputID Input
+%tagValue = OpConstant %uint 1112100427
+; VIDEO_CONSTANTS
+%bool = OpTypeBool
+%outside = OpConstantComposite %v4 %f1 %f1 %f1 %f0
+%zeros = OpConstantComposite %v4 %f0 %f0 %f0 %f0
+%registers = OpTypeArray %uint %count
+%push = OpTypeStruct %registers %uint %uint %uint %uint
+%mat = OpTypeMatrix %v4 4
+%pPush = OpTypePointer PushConstant %push
+%pWord = OpTypePointer PushConstant %uint
+%pDesc = OpTypePointer PhysicalStorageBuffer %u4
+%pRow = OpTypePointer PhysicalStorageBuffer %v4
+%input3 = OpTypePointer Input %v3
+%input2 = OpTypePointer Input %v2
+%input4 = OpTypePointer Input %v4
+%output4 = OpTypePointer Output %v4
+%pc = OpVariable %pPush PushConstant
+%inColor = OpVariable %input4 Input
+%inFactors = OpVariable %input2 Input
+%inPos = OpVariable %input3 Input
+%position = OpVariable %output4 Output
+%o0 = OpVariable %output4 Output
+%o1 = OpVariable %output4 Output
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%xyz = OpLoad %v3 %inPos
+%pos = OpCompositeConstruct %v4 %xyz %f1
+%tagPtr = OpAccessChain %pWord %pc %zero %k10
+%tag = OpLoad %uint %tagPtr
+%screen = OpIEqual %bool %tag %screenTag
+OpSelectionMerge %normal None
+OpBranchConditional %screen %fullscreen %normal
+%fullscreen = OpLabel
+%id = OpLoad %uint %vertexID
+%tx = OpShiftLeftLogical %uint %id %one
+%ux = OpBitwiseAnd %uint %tx %two
+%uy = OpBitwiseAnd %uint %id %two
+%u = OpConvertUToF %float %ux
+%v = OpConvertUToF %float %uy
+%xx = OpFMul %float %u %f2
+%yy = OpFMul %float %v %f2
+%clipX = OpFSub %float %xx %f1
+%clipY = OpFSub %float %f1 %yy
+%screenPos = OpCompositeConstruct %v4 %clipX %clipY %f0 %f1
+%white = OpCompositeConstruct %v4 %f1 %f1 %f1 %f1
+%screenUV = OpCompositeConstruct %v4 %u %v %u %v
+OpStore %position %screenPos
+OpStore %o0 %white
+OpStore %o1 %screenUV
+OpReturn
+%normal = OpLabel
+%direct = OpIEqual %bool %tag %tagValue
+OpSelectionMerge %join None
+OpBranchConditional %direct %immediate %memory
+%immediate = OpLabel
+; VIDEO_PUSH_ROWS
+%combined = OpCompositeConstruct %mat %imm0 %imm1 %imm2 %imm3
+%clipA = OpMatrixTimesVector %v4 %combined %pos
+OpBranch %join
+%memory = OpLabel
+%hp0 = OpAccessChain %pWord %pc %one
+%hp1 = OpAccessChain %pWord %pc %two
+%heapLo = OpLoad %uint %hp0
+%heapHi = OpLoad %uint %hp1
+%lo64 = OpUConvert %ulong %heapLo
+%hi64 = OpUConvert %ulong %heapHi
+%shifted = OpShiftLeftLogical %ulong %hi64 %count
+%heap = OpBitwiseOr %ulong %lo64 %shifted
+%tp = OpAccessChain %pWord %pc %zero %eight
+%table32 = OpLoad %uint %tp
+%tableOffset = OpUConvert %ulong %table32
+%tableAddr = OpIAdd %ulong %heap %tableOffset
+%vo = OpCopyObject %ulong %viewOffset
+%viewTable = OpIAdd %ulong %tableAddr %vo
+%uvTable = OpIAdd %ulong %viewTable %bytes32
+; VIDEO_MEMORY_ROWS
+%world = OpCompositeConstruct %mat %world0 %world1 %world2 %world3
+%projection = OpCompositeConstruct %mat %proj0 %proj1 %proj2 %proj3
+%worldPos = OpMatrixTimesVector %v4 %world %pos
+%worldPoint = OpCompositeInsert %v4 %f1 %worldPos 3
+%clipB = OpMatrixTimesVector %v4 %projection %worldPoint
+OpBranch %join
+%join = OpLabel
+%clip = OpPhi %v4 %clipA %immediate %clipB %validuv
+%scaleUV = OpPhi %v4 %imm4 %immediate %uv0 %validuv
+%uvIn = OpLoad %v2 %inFactors
+%uv4 = OpVectorShuffle %v4 %uvIn %uvIn 0 1 0 1
+%uvOut = OpFMul %v4 %uv4 %scaleUV
+%color = OpLoad %v4 %inColor
+OpStore %position %clip
+OpStore %o0 %color
+OpStore %o1 %uvOut
+OpReturn
+OpFunctionEnd

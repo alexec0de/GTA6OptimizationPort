@@ -16,12 +16,11 @@ GAME = "0x7446510"
 SESSION = "0x98f828c"
 
 
-def menu_ready(line):
+def peek_states(line):
     if b"[rt] peek t=" not in line:
-        return False
+        return None
     values = dict(re.findall(rb"(0x[0-9a-f]+)=([0-9a-f]+)", line))
-    return all((int(values.get(key.encode(), b"0"), 16) & 0xffffffff) == 3
-               for key in (GAME, SESSION))
+    return tuple(int(values.get(key.encode(), b"0"), 16) & 0xffffffff for key in (GAME, SESSION))
 
 
 def main():
@@ -31,11 +30,11 @@ def main():
         if rva not in fields:
             fields.append(rva)
     env = dict(os.environ, GTA6_EMBEDDED_INTRO="1", LEONIDA_PEEK=",".join(fields))
-    marker = run / "menu.ready"
-    capture_menu = env.get("GTA6_GPU_ALPHA_TARGET") == "1" and "LEONIDA_PRESENT_DUMP" not in env
+    marker = run / "after-player.ready"
+    capture_menu = env.get("GTA6_CAPTURE_AFTER_PLAYER") == "1" and "LEONIDA_PRESENT_DUMP" not in env
     if capture_menu:
         env.setdefault("LEONIDA_TRACE_UI_TABLE", "1")
-        env.update(LEONIDA_PRESENT_DUMP=f"{run / 'menu-frame'},60", GTA6_MENU_FRAME_MARKER=str(marker))
+        env.update(LEONIDA_PRESENT_DUMP=f"{run / 'after-player-frame'},60", GTA6_MENU_FRAME_MARKER=str(marker))
     if env.get("GTA6_USE_FAST_XMEM") == "1":
         # The launcher has already set a working fallback on the project drive.
         try:
@@ -78,9 +77,8 @@ def main():
                 while game.poll() is None:
                     lines = (pending + reader.read()).split(b"\n")
                     pending = lines.pop()
-                    if any(menu_ready(line) for line in lines):
-                        if capture_menu:
-                            marker.touch()
+                    if any(peek_states(line) == (3, 3) for line in lines):
+                        (run / "menu.ready").touch()
                         print(f"First-run menu ready after {time.monotonic() - started:.1f} s.", file=report, flush=True)
                         break
                     if movie is None:
@@ -101,6 +99,25 @@ def main():
                 except subprocess.TimeoutExpired:
                     movie.terminate()
                     movie.wait()
+    if capture_menu and game.poll() is None:
+        # Re-read the short startup log so a transition during intro teardown is also seen.
+        # State 3/13 followed PLAYER in the observed Xbox 1.0.2.1 session.
+        with log.open("rb") as reader:
+            seen_menu = False
+            pending = b""
+            while game.poll() is None:
+                lines = (pending + reader.read()).split(b"\n")
+                pending = lines.pop()
+                for line in lines:
+                    states = peek_states(line)
+                    seen_menu |= states == (3, 3)
+                    if seen_menu and states == (3, 13):
+                        marker.touch()
+                        break
+                else:
+                    time.sleep(0.25)
+                    continue
+                break
     status = game.wait()
     with (run / "intro.log").open("a", encoding="utf-8") as report:
         print(f"Game process exited after {time.monotonic() - started:.1f} s, status 0x{status & 0xffffffff:08X}.", file=report)

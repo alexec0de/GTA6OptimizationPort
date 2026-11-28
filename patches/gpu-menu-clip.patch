@@ -1,0 +1,53 @@
+--- a/runtime/shims/d3d12_vulkan_device.cpp
++++ b/runtime/shims/d3d12_vulkan_device.cpp
+@@ -8872,6 +8872,27 @@
+         depth.back = back_masks ? stencil_face(ds.BackFace, back_masks->read, back_masks->write)
+                                 : stencil_face(ds.BackFace, ds.StencilReadMask, ds.StencilWriteMask);
+ 
++        // Compatibility mode for the two Scaleform color passes. Mask-writing
++        // passes must still update stencil for later draws.
++        static const bool menu_clip_fallback = [] {
++            char value[2]{};
++            return GetEnvironmentVariableA("GTA6_GPU_MENU_CLIP", value, sizeof(value)) == 1 && value[0] == '1';
++        }();
++        if (menu_clip_fallback && stages[2].entry && desc.NumRenderTargets == 1 &&
++            desc.BlendState.RenderTarget[0].RenderTargetWriteMask && !depth.depthTestEnable &&
++            (stages[2].entry->name == "%FVertexCxformEAlpha_dc4780ad_Wrapped" ||
++             stages[2].entry->name == "%FVertexCxformEAlpha_bc8bd7de_Wrapped")) {
++            const auto read_only = [](const VkStencilOpState& face) {
++                return !face.writeMask || (face.passOp == VK_STENCIL_OP_KEEP &&
++                       face.failOp == VK_STENCIL_OP_KEEP && face.depthFailOp == VK_STENCIL_OP_KEEP);
++            };
++            const bool bypass = depth.stencilTestEnable && read_only(depth.front) && read_only(depth.back);
++            std::fprintf(stderr, "[rt] GPU menu clip %s: stencil %u, compare %d/%d, bypass %u\n",
++                         stages[2].entry->name.c_str(), unsigned(depth.stencilTestEnable),
++                         int(depth.front.compareOp), int(depth.back.compareOp), unsigned(bypass));
++            if (bypass) depth.stencilTestEnable = VK_FALSE;
++        }
++
+         std::vector<VkPipelineColorBlendAttachmentState> blends(desc.NumRenderTargets);
+         for (UINT i = 0; i < desc.NumRenderTargets; ++i) {
+             const D3D12_RENDER_TARGET_BLEND_DESC& b =
+--- a/runtime/src/vulkan_replay.h
++++ b/runtime/src/vulkan_replay.h
+@@ -5369,6 +5369,20 @@
+                 vk.draw(command_buffer, draw->count, draw->instances, draw->first, draw->first_instance);
+             }
+             vk.end_rendering(command_buffer);
++            if (trace_ui && ui_pipeline.find("ps %FVertexCxformEAlpha_") != std::string::npos) {
++                static std::atomic<unsigned> input_samples{0};
++                const unsigned sample = ++input_samples;
++                if (sample <= 6 || sample == 600) {
++                    const bool zero_vb = !draw->views || draw->views->vertex_buffers.empty() || !draw->views->vertex_buffers[0].va;
++                    std::fprintf(stderr, "[rt] Scaleform inputs %u: area %ux%u, viewport %.0fx%.0f, "
++                                         "scissor %d,%d-%d,%d, stride %llu, zero VB/IB %u/%u, count %u x%u\n",
++                                 sample, d.area.width, d.area.height, draw->viewport.width, draw->viewport.height,
++                                 draw->scissor.left, draw->scissor.top, draw->scissor.right, draw->scissor.bottom,
++                                 static_cast<unsigned long long>(d.vertex_strides.empty() ? 0 : d.vertex_strides[0]),
++                                 unsigned(zero_vb), unsigned(draw->indexed && d.index_buffer == vk.zero_buffer &&
++                                 !draw->index.va), draw->count, draw->instances);
++                }
++            }
+         }
+     }
+     // Predication does not carry over to the next command list.

@@ -41,6 +41,10 @@ OpMemberDecorate %push 4 Offset 140
 %f1 = OpConstant %float 1
 %scale = OpConstant %float 1020
 %bias = OpConstant %float 0.1
+%batchMarker = OpConstant %uint 1447644484
+%marker = OpConstant %uint 1447644483
+%lastReg = OpConstant %uint 31
+; INLINE_CONSTANTS
 %bool = OpTypeBool
 %outside = OpConstantComposite %v4 %f1 %f1 %f1 %f0
 %zeros = OpConstantComposite %v4 %f0 %f0 %f0 %f0
@@ -64,6 +68,23 @@ OpMemberDecorate %push 4 Offset 140
 %o3 = OpVariable %output4 Output
 %main = OpFunction %void None %fn
 %entry = OpLabel
+%c = OpLoad %v4 %inColor
+%f = OpLoad %v4 %inFactors
+%xy = OpLoad %v2 %inPos
+; TRANSFORM_INDEX
+%tagPtr = OpAccessChain %pWord %pc %zero %lastReg
+%tag = OpLoad %uint %tagPtr
+%tagOK = OpIEqual %bool %tag %marker
+%firstGroup = OpIEqual %bool %row %zero
+%inlineZero = OpLogicalAnd %bool %tagOK %firstGroup
+%grouped = OpIEqual %bool %tag %batchMarker
+%useInline = OpLogicalOr %bool %grouped %inlineZero
+OpSelectionMerge %join None
+OpBranchConditional %useInline %inline %memory
+%inline = OpLabel
+; INLINE_ROWS
+OpBranch %join
+%memory = OpLabel
 %hp0 = OpAccessChain %pWord %pc %one
 %hp1 = OpAccessChain %pWord %pc %two
 %heapLo = OpLoad %uint %hp0
@@ -91,35 +112,30 @@ OpMemberDecorate %push 4 Offset 140
 %base = OpIAdd %ulong %heap %baseOffset
 %step = OpShiftRightLogical %uint %dh %sixteen
 %stride = OpBitwiseAnd %uint %step %strideMask
-%c = OpLoad %v4 %inColor
-%f = OpLoad %v4 %inFactors
-%xy = OpLoad %v2 %inPos
-; TRANSFORM_INDEX
 %last = OpIAdd %uint %row %three
 %valid = OpULessThan %bool %last %records
 OpSelectionMerge %done None
 OpBranchConditional %valid %draw %empty
 %draw = OpLabel
 ; TRANSFORM_ROWS
+OpBranch %done
+%empty = OpLabel
+OpBranch %done
+%done = OpLabel
+; MEMORY_RESULT
+OpBranch %join
+%join = OpLabel
+; SELECT_ROWS
 %x = OpCompositeExtract %float %xy 0
 %y = OpCompositeExtract %float %xy 1
 %vertex = OpCompositeConstruct %v4 %x %y %f0 %f1
-%cx = OpDot %float %vertex %r2
-%cy = OpDot %float %vertex %r3
+%cx = OpDot %float %vertex %final2
+%cy = OpDot %float %vertex %final3
 %clip = OpCompositeConstruct %v4 %cx %cy %f0 %f1
 OpStore %position %clip
 OpStore %o0 %c
 OpStore %o1 %f
-OpStore %o2 %r0
-OpStore %o3 %r1
-OpBranch %done
-%empty = OpLabel
-OpStore %position %outside
-OpStore %o0 %zeros
-OpStore %o1 %zeros
-OpStore %o2 %zeros
-OpStore %o3 %zeros
-OpBranch %done
-%done = OpLabel
+OpStore %o2 %final0
+OpStore %o3 %final1
 OpReturn
 OpFunctionEnd

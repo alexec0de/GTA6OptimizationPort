@@ -1,0 +1,78 @@
+; SDR Bink without alpha. Push words 0..2 are texture indices, 3..7 and 11 are paired color coefficients.
+OpCapability Shader
+OpCapability ImageQuery
+OpCapability SampledImageArrayDynamicIndexing
+OpCapability RuntimeDescriptorArray
+OpExtension "SPV_EXT_descriptor_indexing"
+%glsl = OpExtInstImport "GLSL.std.450"
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %main "main" %pc %images %color %uv %out
+OpExecutionMode %main OriginUpperLeft
+OpDecorate %images DescriptorSet 0
+OpDecorate %images Binding 0
+OpDecorate %color Location 0
+OpDecorate %uv Location 1
+OpDecorate %out Location 0
+OpDecorate %registers ArrayStride 4
+OpDecorate %push Block
+OpMemberDecorate %push 0 Offset 0
+OpMemberDecorate %push 1 Offset 128
+OpMemberDecorate %push 2 Offset 132
+OpMemberDecorate %push 3 Offset 136
+OpMemberDecorate %push 4 Offset 140
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%bool = OpTypeBool
+%uint = OpTypeInt 32 0
+%int = OpTypeInt 32 1
+%float = OpTypeFloat 32
+%f2 = OpTypeVector %float 2
+%i2 = OpTypeVector %int 2
+%f4 = OpTypeVector %float 4
+%image = OpTypeImage %float 2D 0 0 0 1 Unknown
+%array = OpTypeRuntimeArray %image
+%arrayPtr = OpTypePointer UniformConstant %array
+%imagePtr = OpTypePointer UniformConstant %image
+%images = OpVariable %arrayPtr UniformConstant
+%zero = OpConstant %uint 0
+%count = OpConstant %uint 32
+%level = OpConstant %int 0
+%one = OpConstant %int 1
+%ones = OpConstantComposite %i2 %one %one
+%zeros = OpConstantComposite %i2 %level %level
+%half = OpConstant %float 0.5
+%four = OpConstant %float 4
+%fOne = OpConstant %float 1
+%registers = OpTypeArray %uint %count
+%push = OpTypeStruct %registers %uint %uint %uint %uint
+%pcPtr = OpTypePointer PushConstant %push
+%wordPtr = OpTypePointer PushConstant %uint
+%pc = OpVariable %pcPtr PushConstant
+%in = OpTypePointer Input %f4
+%output = OpTypePointer Output %f4
+%color = OpVariable %in Input
+%uv = OpVariable %in Input
+%out = OpVariable %output Output
+; VIDEO_COLOR_REGISTERS
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%coords = OpLoad %f4 %uv
+%xy = OpVectorShuffle %f2 %coords %coords 0 1
+%zw = OpVectorShuffle %f2 %coords %coords 2 3
+; VIDEO_COLOR_LOADS
+%haveY = OpINotEqual %bool %word0 %zero
+OpSelectionMerge %readY None
+OpBranchConditional %haveY %readY %emptyY
+%emptyY = OpLabel
+OpKill
+%readY = OpLabel
+; VIDEO_PLANES
+; VIDEO_COEFFICIENTS
+%terms = OpCompositeConstruct %f4 %plane1 %plane2 %fOne %plane0
+; VIDEO_CHANNELS
+%rgb = OpCompositeConstruct %f4 %channel0 %channel1 %channel2 %fOne
+%tint = OpLoad %f4 %color
+%result = OpFMul %f4 %rgb %tint
+OpStore %out %result
+OpReturn
+OpFunctionEnd

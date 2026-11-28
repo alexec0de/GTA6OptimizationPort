@@ -1,0 +1,25 @@
+--- a/tools/build_dstorage_history.py
++++ b/tools/build_dstorage_history.py
+@@ -194,8 +194,8 @@
+     return digest.hexdigest()
+ 
+ 
+-def build(game, output, trainer, base_history=None, json_out=None, if_needed=False):
+-    pools = calib._resolve_pools([str(game)])
++def build(game, output, trainer, base_history=None, json_out=None, if_needed=False, extra_pools=()):
++    pools = calib._resolve_pools([str(game), *map(str, extra_pools)])
+     if any(output.resolve() == Path(p).resolve() for p in pools):
+         raise ValueError("sidecar must be separate from its inputs")
+     stamp = output.with_suffix(".bcph.stamp")
+@@ -254,9 +254,10 @@
+     ap = argparse.ArgumentParser(description=__doc__)
+     ap.add_argument("game", type=Path)
+     ap.add_argument("--out", required=True, type=Path)
++    ap.add_argument("--extra-pool", action="append", type=Path, default=[], help="include another local texture pool")
+     ap.add_argument("--trainer", type=Path, help="native bcpack_history_train executable")
+     ap.add_argument("--base-history", type=Path, help="reuse a local 2D calibration (bc6h.json and bc7.json)")
+     ap.add_argument("--if-needed", action="store_true", help="reuse a complete profile for unchanged inputs")
+     ap.add_argument("--json-out", type=Path, help="also retain locally fitted JSON for reference checks")
+     args = ap.parse_args()
+-    build(args.game, args.out, args.trainer, args.base_history, args.json_out, args.if_needed)
++    build(args.game, args.out, args.trainer, args.base_history, args.json_out, args.if_needed, args.extra_pool)

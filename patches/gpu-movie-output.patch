@@ -1,0 +1,298 @@
+--- a/runtime/shims/d3d12_vulkan_device.cpp
++++ b/runtime/shims/d3d12_vulkan_device.cpp
+@@ -8754,6 +8754,57 @@
+             stage_infos.push_back(info);
+         }
+ 
++        if (direct_menu && vs_stage.entry && !gs_stage.entry && ps_stage.entry &&
++            ps_stage.entry->name.find("PS_Bink") != std::string::npos) {
++            const auto& name = vs_stage.entry->name;
++            if (name == "VS_Bink_e9aa19fd_Wrapped" || name == "VS_Bink_0573489d_Wrapped")
++                graphics_.video_table_offset = 160;
++            else if (name == "VS_Bink_a55b8f10_Wrapped" || name == "VS_Bink_47ebf39d_Wrapped")
++                graphics_.video_table_offset = 192;
++            if (graphics_.video_table_offset == 160 && device_.bindless &&
++                ps_stage.entry->name == "PS_BinkNoAlpha_e9aa19fd_Wrapped") {
++                graphics_.video_color = [set = device_.bindless.get()](std::uint32_t* s) {
++                    const std::uint64_t table = s[8];
++                    constexpr unsigned offsets[] = {64, 32, 96}; // Y, first chroma, second chroma
++                    for (unsigned i = 0; i < 3; ++i) {
++                        std::uint32_t texture[8]{};
++                        s[i] = leonida::fsdraw::arena_words(table + offsets[i], texture, 8)
++                                   ? set->table().lookup(texture) : 0;
++                    }
++                    // Game coefficients are four float4 rows: chroma 1, chroma 2, bias, luma.
++                    // Limited-range BT.709 is the fallback for an unavailable color buffer.
++                    float coeff[16] = {1.793f,-.533f,0,0, 0,-.213f,2.112f,0,
++                                       -.973f,.301f,-1.134f,0, 1.164f,1.164f,1.164f,0};
++                    std::uint32_t desc[4]{}, bits[16]{};
++                    bool from_game = false;
++                    if (leonida::fsdraw::arena_words(table + 192, desc, 4)) {
++                        const auto base = (std::uint64_t(desc[1] & 65535) << 32) | desc[0];
++                        const auto size = std::uint64_t(desc[2]) * std::max(1u, (desc[1] >> 16) & 16383);
++                        if (size >= 64 && leonida::fsdraw::arena_words(base, bits, 16)) {
++                            float decoded[16];
++                            std::memcpy(decoded, bits, sizeof(bits));
++                            if (std::all_of(decoded, decoded + 16, [](float v) { return std::isfinite(v); }) &&
++                                (decoded[12] || decoded[13] || decoded[14])) {
++                                std::memcpy(coeff, decoded, sizeof(coeff));
++                                from_game = true;
++                            }
++                        }
++                    }
++                    const auto pack = [](float v) {
++                        return std::uint32_t(std::int32_t(std::round(std::clamp(v, -4.f, 4.f) * 8191.75f))) & 65535u;
++                    };
++                    for (unsigned c = 0; c < 3; ++c) {
++                        s[3 + 2*c] = pack(coeff[c]) | (pack(coeff[4+c]) << 16);
++                        s[c == 2 ? 11 : 4 + 2*c] = pack(coeff[8+c]) | (pack(coeff[12+c]) << 16);
++                    }
++                    static std::atomic<unsigned> logged{0};
++                    const auto n = ++logged;
++                    if (n <= 3 || n == 120)
++                        std::fprintf(stderr, "[rt] GPU Bink planes %u: indices %u/%u/%u, game color %u\n",
++                                     n, s[0], s[1], s[2], unsigned(from_game));
++                };
++            }
++        }
+         // Input layout -> vertex input, by semantic. A mesh pipeline has none.
+         std::vector<VkVertexInputAttributeDescription> attributes;
+         std::vector<VkVertexInputBindingDescription> bindings;
+@@ -8781,6 +8832,12 @@
+                     input = &e;
+             if (!input) continue;  // the shader does not read this element
+             attributes.push_back({input->register_index, element.InputSlot, format, offset});
++            if (graphics_.direct_menu_matrix && vs_stage.entry->name == "_VBatchVertexCxformEAlpha_bc8bd7de_Wrapped" &&
++                input->register_index == 1 && element.InputSlot == 0 &&
++                element.InputSlotClass == D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA) {
++                if (format == VK_FORMAT_R8G8B8A8_UNORM) graphics_.menu_selector_offset = offset + 2;
++                if (format == VK_FORMAT_B8G8R8A8_UNORM) graphics_.menu_selector_offset = offset;
++            }
+             const bool instance = element.InputSlotClass == D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA;
+             // Step rate 0: every instance reads element 0, which a stride of 0 gives (set at each draw).
+             if (instance && element.InstanceDataStepRate == 0) graphics_.zero_step_slots |= 1u << element.InputSlot;
+@@ -8852,6 +8909,7 @@
+                                                                : VK_CULL_MODE_NONE;
+         // With the negative-height viewport, framebuffer winding matches D3D12's screen-space winding.
+         raster.frontFace = r.FrontCounterClockwise ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
++        if (graphics_.video_color) raster.cullMode = VK_CULL_MODE_NONE;
+         // The D24-as-D32 pixel stage applies the bias itself, in D24 units (depth24_fragment above): the
+         // rasterizer's bias stays off and zero, so its clamp needs no depthBiasClamp feature either.
+         raster.depthBiasEnable = !depth24_fragment && (r.DepthBias || r.SlopeScaledDepthBias != 0.0f);
+--- a/runtime/src/vulkan_backend.h
++++ b/runtime/src/vulkan_backend.h
+@@ -1172,6 +1172,7 @@
+         // Host reads of small CPU-written inputs. Unlike buffer_at, the whole range must be in one CPU-writable
+         // mapping: a partial read would see bytes the application has not written through the D3D12 API. The
+         // binding's host pointer is null on DEFAULT and READBACK heaps, whose mapped bytes the GPU can write.
++        replay_.movie_output = [this](ResourceId id) { movie_target_.store(id, std::memory_order_release); };
+         replay_.host_at = [this](std::uint64_t va, std::uint64_t bytes, const std::uint8_t*& host) {
+             BufferVaIndex<ResourceId>::Hit hit{};
+             if (!buffer_vas_.find(va, hit, bytes)) return HostReadStatus::absent;
+@@ -1763,6 +1764,7 @@
+     // Set once, before the first queue exists.
+     using InputProbe = std::function<void(std::span<const CommandList* const>, std::uint64_t, const char*)>;
+     void set_input_probe(InputProbe probe) { input_probe_ = std::move(probe); }
++    std::atomic<ResourceId> movie_target_{0};  // consumed by the next multi-plane present
+     bool diagnostic_buffer(std::uint64_t va, std::uint64_t& host, std::uint64_t& room) {
+         std::shared_lock lock(resource_mutex_);
+         BufferVaIndex<ResourceId>::Hit hit{};
+--- a/runtime/src/vulkan_present.h
++++ b/runtime/src/vulkan_present.h
+@@ -566,11 +566,32 @@
+         bool rollback_source = false;
+         VkImageLayout prev_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+         std::array<RollbackPlane, 2> plane_rollbacks{};  // present_planes(): the same, per plane
++        PresentPlanes movie_planes{};
+         if (planes) {
+             std::array<ResourceBinding, 2> current{};
+             bool found_all = true;
+             {
+                 std::shared_lock resource_lock(context_.resource_mutex_);
++                const auto movie = context_.movie_target_.exchange(0, std::memory_order_acq_rel);
++                if (movie) {
++                    const auto* target = context_.resolve(movie);
++                    if (target && target->image && target->sampled && target->samples == 1 &&
++                        target->aspects == VK_IMAGE_ASPECT_COLOR_BIT && target->width == 3840 && target->height == 2160 &&
++                        !detail::blit_unsupported_format(target->format)) {
++                        movie_planes = *planes;
++                        movie_planes.count = 1;
++                        movie_planes.plane[0] = PresentPlane{};
++                        movie_planes.plane[0].source = movie;
++                        static std::atomic<unsigned> shown{0};
++                        const auto n = ++shown;
++                        if (n == 1 || n == 120)
++                            std::fprintf(stderr, "[rt] GPU movie present %u: target 0x%llx, scene 0x%llx, overlay 0x%llx\n",
++                                         n, static_cast<unsigned long long>(movie),
++                                         static_cast<unsigned long long>(planes->plane[0].source),
++                                         static_cast<unsigned long long>(planes->count > 1 ? planes->plane[1].source : 0));
++                        planes = &movie_planes;
++                    }
++                }
+                 for (std::uint32_t i = 0; i < planes->count; ++i) {
+                     const ResourceBinding* found = context_.resolve(planes->plane[i].source);
+                     if (found && found->image && found->aspects == VK_IMAGE_ASPECT_COLOR_BIT && found->sampled)
+--- a/runtime/src/vulkan_replay.h
++++ b/runtime/src/vulkan_replay.h
+@@ -895,6 +895,7 @@
+     // unbound (D3D12 allows it; dynamic rendering needs the formats to agree). Bit i: colour slot i, bit 8: depth
+     // and stencil. Null when it cannot be built.
+     static constexpr std::uint32_t unbound_depth = 1u << 8;
++    std::uint32_t menu_selector_offset = UINT32_MAX;
+     static constexpr std::uint32_t rectangle_stage = 1u << 9;
+     // IA topology requiring a fourth-corner geometry stage. Zero when the PSO already contains the stage.
+     std::uint32_t rectangle_variant_topology = 0;
+@@ -902,6 +903,8 @@
+     // What `variant` would return when it is built already and nobody is building one, else null; builds nothing. See
+     // ComputePipeline::built.
+     std::function<VkPipeline(std::uint32_t flags)> built;
++    unsigned video_table_offset = 0;
++    std::function<void(std::uint32_t*)> video_color;
+     bool large = false;  // as ComputePipeline::large
+     std::uint32_t samples = 1;  // rasterizationSamples; every bound attachment must have this count
+     bool async_build = false;
+@@ -1137,6 +1140,7 @@
+     // CPU-written inputs, such as the pointer list of an ARRAY_OF_POINTERS TLAS build.
+     std::function<HostReadStatus(std::uint64_t va, std::uint64_t bytes, const std::uint8_t*&)> host_at;
+     // Zeroed memory that unbound vertex-buffer slots and an unbound index buffer read (D3D12 reads zeros there).
++    std::function<void(ResourceId)> movie_output;
+     VkBuffer zero_buffer = VK_NULL_HANDLE;
+     VkDeviceSize zero_offset = 0;
+     VkDeviceSize zero_size = 0;
+@@ -4330,10 +4334,87 @@
+     }
+ }
+ 
++// Snapshot the movie's two column-major matrices and its two UV scales at draw time.
++inline bool video_constants(ShaderUserData& data, unsigned view_slot) {
++    const auto read = [&](unsigned slot, unsigned skip, float* out, unsigned words) {
++        std::uint32_t desc[4]{}, bits[16]{};
++        if (!fsdraw::arena_words(std::uint64_t(data.s[8]) + slot, desc, 4)) return false;
++        const auto stride = (desc[1] >> 16) & 0x3fff;
++        const auto extent = std::uint64_t(desc[2]) * std::max(1u, stride);
++        const auto base = (std::uint64_t(desc[1] & 0xffff) << 32) | desc[0];
++        if (extent < skip + words * 4 || !fsdraw::arena_words(base + skip, bits, words)) return false;
++        std::memcpy(out, bits, words * 4);
++        return true;
++    };
++    float world[16], projection[16], uv[4], result[16];
++    if (!read(0, 0, world, 16) || !read(view_slot, 352, projection, 16) ||
++        !read(view_slot + 32, 96, uv, 4)) return false;
++    for (unsigned col = 0; col < 4; ++col)
++        for (unsigned row = 0; row < 4; ++row)
++            result[4 * col + row] = projection[row] * world[4 * col] +
++                projection[4 + row] * world[4 * col + 1] + projection[8 + row] * world[4 * col + 2] +
++                (col == 3 ? projection[12 + row] : 0.0f);
++    std::memcpy(data.s + 12, result, sizeof(result));
++    std::memcpy(data.s + 28, uv, sizeof(uv));
++    return true;
++}
++
+ // Ends the debug labels a submission left open, so every command buffer is balanced as Vulkan requires.
+ inline void close_labels(VkCommandBuffer command_buffer, const ReplayFunctions& vk, std::uint32_t& open_labels) {
+     for (; open_labels && vk.end_label; --open_labels) vk.end_label(command_buffer);
+     open_labels = 0;
++}
++
++// Scaleform stores the transform number in the normalized blue byte of COLOR1.
++// Preserve triangle order and validate the complete batch before recording any part.
++inline bool emit_menu_groups(const Draw& draw, const detail::PreparedDraw& prepared,
++                             const ReplayFunctions& vk, VkCommandBuffer cb, ShaderUserData& data) {
++    const auto& pipeline = *prepared.graphics;
++    if (!draw.indexed || draw.topology != 4 || !draw.views || !draw.count || draw.count % 3 ||
++        !vk.host_at || data.s[31] != 1447644483u) return false;
++    const auto& vb = draw.views->vertex_buffers[0];
++    const unsigned width = prepared.index_type == VK_INDEX_TYPE_UINT16 ? 2 : 4;
++    if (pipeline.menu_selector_offset >= vb.stride || vb.size < vb.stride ||
++        (std::uint64_t(draw.first) + draw.count) * width > draw.index.size) return false;
++    std::uint32_t descriptor[4]{};
++    if (!fsdraw::arena_words(data.s[8], descriptor, 4) || ((descriptor[1] >> 16) & 0x3fff) != 16 ||
++        descriptor[2] < 8 || descriptor[2] > 1024 || descriptor[2] % 4) return false;
++    const std::uint8_t *vertices{}, *indices{};
++    if (vk.host_at(vb.va, vb.size, vertices) != HostReadStatus::ok ||
++        vk.host_at(draw.index.va, draw.index.size, indices) != HostReadStatus::ok) return false;
++    struct Run { std::uint32_t first, count, group; };
++    // Owned by this draw; the manually loaded game uses the process TLS slots.
++    std::vector<Run> runs;
++    indices += std::uint64_t(draw.first) * width;
++    std::uint32_t group = 0;
++    for (std::uint32_t i = 0; i < draw.count; ++i) {
++        std::uint32_t index = 0;
++        std::memcpy(&index, indices + std::uint64_t(i) * width, width);
++        const auto vertex = std::int64_t(index) + draw.base_vertex;
++        if (vertex < 0 || std::uint64_t(vertex) >= vb.size / vb.stride) return false;
++        const auto selected = vertices[vertex * vb.stride + pipeline.menu_selector_offset];
++        if (selected >= descriptor[2] / 4 || (i % 3 && selected != group)) return false;
++        group = selected;
++        if (i % 3 == 0) {
++            if (runs.empty() || runs.back().group != group) runs.push_back({i, 0, group});
++            runs.back().count += 3;
++        }
++    }
++    const auto base = (std::uint64_t(descriptor[1] & 0xffff) << 32) | descriptor[0];
++    std::array<std::uint32_t, 4096> matrices;
++    if (!fsdraw::arena_words(base, matrices.data(), descriptor[2] * 4)) return false;
++    vk.bind_index_buffer(cb, prepared.index_buffer, prepared.index_offset, prepared.index_type);
++    data.s[31] = 1447644484u;  // this subdraw has exactly one transform
++    for (const auto& run : runs) {
++        std::memcpy(data.s + 12, matrices.data() + run.group * 16, 64);
++        vk.push_constants(cb, pipeline.layout, pipeline.push_stages, 48, 80, data.s + 12);
++        vk.draw_indexed(cb, run.count, draw.instances, draw.first + run.first, draw.base_vertex, draw.first_instance);
++    }
++    static std::atomic<unsigned> logged{0};
++    if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
++        std::fprintf(stderr, "[rt] GPU menu batch: %u indices, %zu ordered runs, %u available transforms\n",
++                     draw.count, runs.size(), descriptor[2] / 4);
++    return true;
+ }
+ 
+ // Writes a prepared list. With a tracker, barriers start from the tracked layouts and update them.
+@@ -5281,6 +5362,23 @@
+                                         std::uint32_t(std::max(0, s.bottom - std::max(0, s.top)))}};
+                 vk.set_scissor(command_buffer, 0, 1, &scissor);
+             }
++            const bool screen_movie = graphics.video_color && !raster.arguments &&
++                d.area.width == 3840 && d.area.height == 2160 && !d.colors.empty() && d.colors[0].id;
++            if (graphics.video_table_offset) {
++                const bool direct = video_constants(data, graphics.video_table_offset);
++                data.s[10] = direct ? 1112100427u : 0u;
++                if (graphics.video_color) {
++                    graphics.video_color(data.s);
++                    vk.push_constants(command_buffer, graphics.layout, graphics.push_stages, 0, 32, data.s);
++                }
++                if (screen_movie) data.s[10] = 1112100428u;
++                vk.push_constants(command_buffer, graphics.layout, graphics.push_stages, 40, 88, data.s + 10);
++                static std::atomic<unsigned> samples{0};
++                const auto n = ++samples;
++                if (n <= 4 || n == 120 || n == 600)
++                    std::fprintf(stderr, "[rt] GPU Bink draw %u: direct matrix %u, render area %ux%u\n",
++                                 n, unsigned(direct), d.area.width, d.area.height);
++            }
+             // A mesh pipeline has no input assembly: its topology comes from the shader, and neither the topology
+             // nor primitive restart is dynamic state there (VUID-VkGraphicsPipelineCreateInfo-pDynamicStates-07065).
+             if (!draw->mesh) {
+@@ -5351,7 +5449,23 @@
+                 vk.bind_vertex_buffers2(command_buffer, slot, 1, &d.vertex_buffers[slot], &d.vertex_offsets[slot],
+                                         &d.vertex_sizes[slot], &d.vertex_strides[slot]);
+             }
+-            if (raster.arguments) {
++            if (screen_movie) {
++                const VkViewport viewport{0, float(d.area.height), float(d.area.width), -float(d.area.height), 0, 1};
++                const VkRect2D scissor{{0, 0}, d.area};
++                if (graphics.viewport_with_count) {
++                    vk.set_viewport_with_count(command_buffer, 1, &viewport);
++                    vk.set_scissor_with_count(command_buffer, 1, &scissor);
++                } else {
++                    vk.set_viewport(command_buffer, 0, 1, &viewport);
++                    vk.set_scissor(command_buffer, 0, 1, &scissor);
++                }
++                vk.set_primitive_topology(command_buffer, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
++                vk.draw(command_buffer, 3, 1, 0, 0);
++                if (vk.movie_output) vk.movie_output(d.colors[0].id);
++            } else if (!raster.arguments && graphics.menu_selector_offset != UINT32_MAX &&
++                emit_menu_groups(*draw, d, vk, command_buffer, data)) {
++                // All indexed triangles were recorded in order above.
++            } else if (raster.arguments) {
+                 indirect_stats::note(indirect_stats::Event::emitted);
+                 const auto& arg = *raster.arguments;
+                 if (draw->indexed) {
