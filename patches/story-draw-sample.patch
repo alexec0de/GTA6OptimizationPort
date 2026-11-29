@@ -1,0 +1,30 @@
+--- a/runtime/src/fsdraw_probe.h
++++ b/runtime/src/fsdraw_probe.h
+@@ -23,6 +23,7 @@
+ 
+ struct State {
+     std::mutex mutex;
++    std::atomic<unsigned> capture_draws{0};  // bounded sample following the marked present
+     std::unordered_map<std::uintptr_t, std::string> pipelines;  // graphics PSO id -> description
+     std::set<std::array<std::uint32_t, 8>> tsharps;             // T#s that have a bindless entry
+     const std::uint8_t* arena = nullptr;                        // the GPU address arena's host mapping
+--- a/runtime/src/vulkan_replay.h
++++ b/runtime/src/vulkan_replay.h
+@@ -5240,6 +5240,17 @@
+         } else if (raster.state) {
+             const Draw* draw = raster.state;
+             const detail::PreparedDraw& d = prepared.draws[p.draw];
++            static const bool trace_capture = std::getenv("LEONIDA_TRACE_UI_TABLE") != nullptr;
++            if (trace_capture) {
++                auto& budget = fsdraw::state().capture_draws;
++                unsigned left = budget.load(std::memory_order_relaxed);
++                while (left && !budget.compare_exchange_weak(left, left - 1, std::memory_order_relaxed)) {}
++                if (left)
++                    std::fprintf(stderr, "[rt] capture draw %u: %s, target 0x%llx, skipped %u, indirect %u\n",
++                                 33 - left, fsdraw::pipeline(draw->pipeline).c_str(),
++                                 static_cast<unsigned long long>(d.colors.empty() ? 0 : d.colors[0].id),
++                                 unsigned(d.skipped), unsigned(bool(raster.arguments)));
++            }
+             if (d.skipped) continue;  // could not be resolved in prepare: dropped
+             if constexpr (Checkpoints)
+                 checkpoints->record(command_buffer, i, CheckpointKind::draw,

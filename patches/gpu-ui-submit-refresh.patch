@@ -1,0 +1,45 @@
+--- a/runtime/shims/d3d12_vulkan_device.cpp
++++ b/runtime/shims/d3d12_vulkan_device.cpp
+@@ -353,6 +353,11 @@
+ 
+     // The bytes of all targets, and how many there are.
+     std::size_t size() const { return target_bytes_; }
++    bool has_ui_upload() const {
++        return std::any_of(targets_.begin(), targets_.end(), [](const Target& target) {
++            return target.end - target.begin == 182452224;
++        });
++    }
+     std::size_t targets() const { return targets_.size(); }
+     // The pages covered: [first(), last()), 4 KiB aligned.
+     std::uintptr_t first() const { return first_; }
+@@ -2203,7 +2208,29 @@
+         }
+         heap_ms += std::chrono::duration<double, std::milli>(clock::now() - heaps_start).count();
+         probe_census();  // LOCAL DIAGNOSTIC
+-        if (!pages) return;
++        if (!pages) {
++            // A frame can submit menu draws after the first shadow refresh. The title
++            // can rewrite its shared UI upload between those submissions.
++            static const bool ui_shadow = [] {
++                const char* option = std::getenv("GTA6_REFRESH_UI_EVERY_SUBMIT");
++                return option && std::strcmp(option, "1") == 0;
++            }();
++            if (!ui_shadow) return;
++            const leonida::submit_phases::Scope timed(leonida::submit_phases::shadows);
++            std::lock_guard lock(shadow_mutex);
++            for (const ShadowPagesPtr& tracker : shadows) {
++                if (!tracker->has_ui_upload()) continue;
++                const auto copied = tracker->refresh(true);
++                if (copied) {
++                    static std::atomic<unsigned> reports{0};
++                    const unsigned n = reports.fetch_add(1, std::memory_order_relaxed) + 1;
++                    if ((n & (n - 1)) == 0)
++                        std::fprintf(stderr, "[rt] GPU UI upload: intermediate submit copied %llu bytes (#%u)\n",
++                                     static_cast<unsigned long long>(copied), n);
++                }
++            }
++            return;
++        }
+         const leonida::submit_phases::Scope timed(leonida::submit_phases::shadows);
+         std::lock_guard lock(shadow_mutex);
+         if (shadows.empty()) return;

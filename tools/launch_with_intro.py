@@ -35,6 +35,7 @@ def main():
     capture_story = (env.get("GTA6_CAPTURE_STORY_LOAD") == "1" and not capture_menu
                      and "LEONIDA_PRESENT_DUMP" not in env)
     if capture_story:
+        env.setdefault("LEONIDA_TRACE_UI_TABLE", "1")
         marker = run / "story-load.ready"
         env.update(LEONIDA_PRESENT_DUMP=f"{run / 'story-load-frame'},30", GTA6_MENU_FRAME_MARKER=str(marker))
     if capture_menu:
@@ -110,12 +111,17 @@ def main():
         try:
             with log.open("rb") as reader:
                 seen_menu = seen_player = False
+                story_samples = 0
                 pending = b""
                 while game.poll() is None:
                     lines = (pending + reader.read()).split(b"\n")
                     pending = lines.pop()
                     for line in lines:
                         states = peek_states(line)
+                        if states is None:
+                            continue
+                        if states != (3, 0):
+                            story_samples = 0
                         if states == (3, 3):
                             seen_menu, seen_player = True, False
                         elif seen_menu and states == (3, 13):
@@ -123,7 +129,11 @@ def main():
                             if capture_menu:
                                 break
                         elif capture_story and seen_player and states == (3, 0):
-                            break
+                            # The first sample precedes the story archive opens.
+                            # Take the frame four seconds into this state (two more peeks).
+                            story_samples += 1
+                            if story_samples >= 3:
+                                break
                     else:
                         time.sleep(0.25)
                         continue

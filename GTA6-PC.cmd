@@ -21,6 +21,9 @@ if defined VK_ICD_FILENAMES goto :boot
 if exist "local\software-vulkan.txt" goto :low
 goto :boot
 :hardware
+if not defined GTA6_CAPTURE_STORY_LOAD set "GTA6_CAPTURE_STORY_LOAD=1"
+if not defined LEONIDA_SLOT31_CPU_TWIN set "LEONIDA_SLOT31_CPU_TWIN=1"
+if "%GTA6_FULL_VALUE_WAITS%"=="1" if not defined LEONIDA_VALUE_WAIT_TIMEOUT_MS set "LEONIDA_VALUE_WAIT_TIMEOUT_MS=2000"
 if not defined GTA6_APPROXIMATE_GRAPHICS_BC7 set "GTA6_APPROXIMATE_GRAPHICS_BC7=1"
 rem The story load exhausts the default 64 MiB of GPU-visible title windows.
 if not defined LEONIDA_TITLE_WINDOWS_MB set "LEONIDA_TITLE_WINDOWS_MB=96"

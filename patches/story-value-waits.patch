@@ -1,0 +1,132 @@
+--- a/runtime/shims/d3d12_xs_list_values.h
++++ b/runtime/shims/d3d12_xs_list_values.h
+@@ -362,6 +362,7 @@
+         if (writes.empty() || exiting_.load(std::memory_order_relaxed)) return;  // stop(): see there
+         {
+             std::lock_guard lock(mutex_);
++            if (watched_address_) for (const Write& w : writes) observe_write(w);
+             writes_.push_back({std::move(queue), value, std::move(writes)});
+         }
+         start_or_settle();
+@@ -409,6 +410,11 @@
+     // (the earliest such write). False when there is none.
+     bool relay(const Wait& wait, ID3D12Fence*& fence, std::uint64_t& value) {
+         std::lock_guard lock(mutex_);
++        if (full_waits_ && !watched_address_ && wait.address) {
++            watched_address_ = wait.address;
++            for (const auto& group : writes_)
++                for (const auto& w : group.writes) observe_write(w);
++        }
+         const std::uint8_t need = wait.wide ? 8 : 4;
+         for (const WriteGroup& group : writes_)
+             for (const Write& write : group.writes)
+@@ -542,6 +548,9 @@
+             const unsigned long parsed = std::strtoul(text, nullptr, 10);
+             if (parsed > 0 && parsed < 600000) timeout = static_cast<unsigned>(parsed);
+         }
++        char mode[4]{};
++        full_waits_ = GetEnvironmentVariableA("GTA6_FULL_VALUE_WAITS", mode, sizeof(mode)) == 1 && mode[0] == '1';
++        if (full_waits_) std::fprintf(stderr, "[rt] WaitValue experiment: full deadline %u ms, short waits disabled\n", timeout);
+         timeout_ms_.store(timeout, std::memory_order_relaxed);
+     }
+ 
+@@ -912,7 +921,7 @@
+             if (streak && streak->timeouts >= kDemoteAfter) cut_short = true;
+             if (!streak || !streak->met) unknown = true;
+         }
+-        cut_short = (cut_short || (demoted_ && unknown)) && kDemotedTimeoutMs < full;
++        cut_short = !full_waits_ && (cut_short || (demoted_ && unknown)) && kDemotedTimeoutMs < full;
+         if (cut_short) bump(counters().gates_short);
+         gate.started = true;
+         gate.cut_short = cut_short;
+@@ -975,7 +984,7 @@
+         }
+         bump(counters().gates_timed_out);
+         const unsigned full = timeout_ms_.load(std::memory_order_relaxed);
+-        if (++timeouts_in_a_row_ >= kDemoteAllAfter && !demoted_ && kDemotedTimeoutMs < full) {
++        if (!full_waits_ && ++timeouts_in_a_row_ >= kDemoteAllAfter && !demoted_ && kDemotedTimeoutMs < full) {
+             demoted_ = true;
+             bump(counters().demotions);
+             static std::atomic<unsigned> logged{0};
+@@ -995,7 +1004,12 @@
+             if (!streak) streak = add_streak(wait.address);
+             ++streak->timeouts;
+             std::uint64_t now = 0;
+-            read_value(wait.address, wait.wide, now);
++            const bool readable = read_value(wait.address, wait.wide, now);
++            if (full_waits_ && wait.address == watched_address_ && timeout_reports_++ < 16)
++                std::fprintf(stderr, "[rt] WaitValue timeout: address 0x%llx cmp %u reference 0x%llx memory 0x%llx "
++                             "readable %d, exact-address value writes pending at watch start or submitted since %llu "
++                             "(last value 0x%llx, bytes %u)\n", wait.address, wait.comparison, wait.reference, now,
++                             int(readable), watched_writes_, watched_value_, watched_width_);
+             if (!streak->logged) {
+                 streak->logged = true;
+                 static std::atomic<unsigned> addresses{0};
+@@ -1008,7 +1022,7 @@
+                                  wait.comparison, static_cast<unsigned long long>(wait.reference),
+                                  static_cast<unsigned long long>(now));
+             }
+-            if (streak->timeouts == kDemoteAfter) {
++            if (!full_waits_ && streak->timeouts == kDemoteAfter) {
+                 static std::atomic<unsigned> demoted{0};
+                 if (demoted.fetch_add(1, std::memory_order_relaxed) < 16)
+                     std::fprintf(stderr, "[rt] d3d12_xs: the wait for 0x%llx timed out %u times in a row; it gets "
+@@ -1024,6 +1038,17 @@
+     HANDLE timer_ = nullptr;
+     HANDLE thread_ = nullptr;
+     HANDLE releaser_ = nullptr;
++    bool full_waits_ = false;
++    // One address per session, chosen by the first unresolved relay lookup.
++    // All observations below are protected by mutex_.
++    std::uint64_t watched_address_ = 0, watched_writes_ = 0, watched_value_ = 0;
++    unsigned watched_width_ = 0, timeout_reports_ = 0;
++    void observe_write(const Write& w) {
++        if (w.address != watched_address_ || w.kind != WriteKind::value) return;
++        ++watched_writes_;
++        watched_value_ = w.value;
++        watched_width_ = w.bytes;
++    }
+     std::atomic<unsigned> timeout_ms_{200};
+     std::deque<WriteGroup> writes_;
+     std::deque<Gate> gates_;
+--- a/runtime/shims/d3d12_vulkan_device.cpp
++++ b/runtime/shims/d3d12_vulkan_device.cpp
+@@ -12740,6 +12740,21 @@
+         entry->memory.check(0, check_pages_before_read(),
+                             [&] { return probe_title_memory(entry->cpu, span, false); });
+         title_stats_.unreadable += entry->memory.pending();
++        if (entry->memory.pending()) {
++            static std::atomic<unsigned> pending_samples{0};
++            const auto sample = pending_samples.fetch_add(1, std::memory_order_relaxed) + 1;
++            if (sample <= 8 || (sample & (sample - 1)) == 0) {
++                MEMORY_BASIC_INFORMATION info{};
++                std::uintptr_t at = 0;
++                const bool readable = leonida::texture_memory_readable(entry->cpu, span, nullptr, &at);
++                VirtualQuery(reinterpret_cast<const void*>(at), &info, sizeof(info));
++                std::fprintf(stderr, "[rt] slot-70 pending texture #%u: gpu 0x%llx cpu 0x%llx span %llu "
++                             "format %u layout 0x%x reprobe readable %d offset 0x%llx region state 0x%lx protect 0x%lx size %zu\n",
++                             sample, address, static_cast<unsigned long long>(entry->cpu), span,
++                             unsigned(d.format), unsigned(d.layout), int(readable), static_cast<unsigned long long>(at - entry->cpu),
++                             info.State, info.Protect, info.RegionSize);
++            }
++        }
+         // The image takes the view's format too when the element is the same size (five-star-recomp does the same);
+         // views in other formats of the same description add theirs (place_title_view).
+         const auto add = [&](DXGI_FORMAT f) {
+--- a/runtime/src/title_texture_memory.h
++++ b/runtime/src/title_texture_memory.h
+@@ -32,10 +32,13 @@
+ using TexturePageCommitter = bool (*)(const void*, std::size_t);
+ 
+ // Check the whole footprint. A committed first page says nothing about a streamed mip farther on.
+-inline bool texture_memory_readable(std::uintptr_t base, std::uint64_t size, TexturePageCommitter commit = nullptr) {
++inline bool texture_memory_readable(std::uintptr_t base, std::uint64_t size, TexturePageCommitter commit = nullptr,
++                                    std::uintptr_t* probe_address = nullptr) {
++    if (probe_address) *probe_address = base;
+     if (!base || !size || size > (std::numeric_limits<std::uintptr_t>::max)() - base) return false;
+     const auto end = base + size;
+     for (auto at = base; at < end;) {
++        if (probe_address) *probe_address = at;
+         MEMORY_BASIC_INFORMATION region{};
+         const auto* address = reinterpret_cast<const void*>(at);
+         if (!VirtualQuery(address, &region, sizeof(region))) return false;

@@ -15,12 +15,13 @@
          std::call_once(once, [] {
 --- a/runtime/src/vulkan_present.h
 +++ b/runtime/src/vulkan_present.h
-@@ -474,6 +474,30 @@
+@@ -474,6 +474,31 @@
          last_tore_ = false;
          probe_path(binding, source, planes);  // LOCAL DIAGNOSTIC
          if (!ok_) return VK_ERROR_INITIALIZATION_FAILED;
 +        if (const auto* dir = dump_.menu_directory(); dir && dump_.due(presented_) && !menu_inputs_sampled_) {
 +            menu_inputs_sampled_ = true;
++            fsdraw::state().capture_draws.store(32, std::memory_order_relaxed);
 +            const auto frame = presented_ + 1;
 +            std::fprintf(stderr, "[rt] menu frame %llu: %u presentation planes before composition\n",
 +                         static_cast<unsigned long long>(frame), planes ? planes->count : unsigned(binding != nullptr));
