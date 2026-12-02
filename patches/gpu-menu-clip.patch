@@ -10,17 +10,17 @@
 +            char value[2]{};
 +            return GetEnvironmentVariableA("GTA6_GPU_MENU_CLIP", value, sizeof(value)) == 1 && value[0] == '1';
 +        }();
-+        if (menu_clip_fallback && stages[2].entry && desc.NumRenderTargets == 1 &&
++        if ((graphics_.loading_texture || menu_clip_fallback) && stages[2].entry && desc.NumRenderTargets == 1 &&
 +            desc.BlendState.RenderTarget[0].RenderTargetWriteMask && !depth.depthTestEnable &&
-+            (stages[2].entry->name == "%FVertexCxformEAlpha_dc4780ad_Wrapped" ||
++            (graphics_.loading_texture || stages[2].entry->name == "%FVertexCxformEAlpha_dc4780ad_Wrapped" ||
 +             stages[2].entry->name == "%FVertexCxformEAlpha_bc8bd7de_Wrapped")) {
 +            const auto read_only = [](const VkStencilOpState& face) {
 +                return !face.writeMask || (face.passOp == VK_STENCIL_OP_KEEP &&
 +                       face.failOp == VK_STENCIL_OP_KEEP && face.depthFailOp == VK_STENCIL_OP_KEEP);
 +            };
 +            const bool bypass = depth.stencilTestEnable && read_only(depth.front) && read_only(depth.back);
-+            std::fprintf(stderr, "[rt] GPU menu clip %s: stencil %u, compare %d/%d, bypass %u\n",
-+                         stages[2].entry->name.c_str(), unsigned(depth.stencilTestEnable),
++            std::fprintf(stderr, "[rt] GPU UI clip %s / %s: stencil %u, compare %d/%d, bypass %u\n",
++                         stages[0].entry ? stages[0].entry->name.c_str() : "-", stages[2].entry->name.c_str(), unsigned(depth.stencilTestEnable),
 +                         int(depth.front.compareOp), int(depth.back.compareOp), unsigned(bypass));
 +            if (bypass) depth.stencilTestEnable = VK_FALSE;
 +        }

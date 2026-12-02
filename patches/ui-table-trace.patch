@@ -101,10 +101,27 @@ index 5a3e569..013e79e 100644
  // a new one, so each logical query keeps a contiguous slot range and its result is the sum of that range
  // (statistics_sum.comp). A Begin or End of another query kind leaves the segments alone.
  inline ReplayResult plan_overlapping_statistics_segments(PreparedList& out) {
-@@ -5202,6 +5203,32 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
+@@ -5202,6 +5203,49 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
              std::copy(draw->user_data.begin(), draw->user_data.end(), data.s);
              data.heap_base = vk.heap_base;
              data.code_base = graphics.code_base;
++            if (graphics.loading_texture) data.s[31] = graphics.loading_texture(data.s[8]);
++            if (graphics.loading_portrait) {
++                // In this shader pair the T# starts at s8, followed by the transform V# at byte 32.
++                std::uint32_t view[4]{};
++                data.s[30] = 0;
++                if (data.s[8] && fsdraw::arena_words(std::uint64_t(data.s[8]) + 32, view, 4)) {
++                    const auto base = (std::uint64_t(view[1] & 65535u) << 32) | view[0];
++                    const auto stride = std::max(1u, (view[1] >> 16) & 16383u);
++                    if (base && std::uint64_t(view[2]) * stride >= 64 && fsdraw::arena_words(base, data.s + 12, 16))
++                        data.s[30] = 1447644483u;
++                }
++                static std::atomic<unsigned> samples{0};
++                const unsigned n = ++samples;
++                if (n <= 7)
++                    std::fprintf(stderr, "[rt] portrait transform %u: direct %u, rows [%s]\n", n,
++                                 unsigned(data.s[30] != 0), data.s[30] ? fsdraw::hex_words(data.s + 12, 16).c_str() : "");
++            }
 +            // Inspect the two reads made by the retail UI shader pair, after table refresh.
 +            static const bool trace_ui = std::getenv("LEONIDA_TRACE_UI_TABLE") != nullptr;
 +            const auto ui_pipeline = trace_ui ? fsdraw::pipeline(draw->pipeline) : std::string{};

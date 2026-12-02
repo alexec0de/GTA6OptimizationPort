@@ -1,0 +1,52 @@
+--- a/runtime/src/vulkan_present.h
++++ b/runtime/src/vulkan_present.h
+@@ -895,11 +895,14 @@
+             if (is_source) ++probe_written_;
+             return;
+         }
+-        if (binding.samples > 1 || bf.block != 1 || !bf.bytes) {
++        const bool bc7 = output_dir && (binding.format == VK_FORMAT_BC7_UNORM_BLOCK ||
++                                        binding.format == VK_FORMAT_BC7_SRGB_BLOCK);
++        if (binding.samples > 1 || (bf.block != 1 && !bc7) || !bf.bytes) {
+             std::fprintf(stderr, "[rt] present-probe: %s format %d not read back\n", prefix, int(binding.format));
+             return;
+         }
+-        const VkDeviceSize size = VkDeviceSize(binding.width) * binding.height * bf.bytes;
++        const VkDeviceSize size = ((VkDeviceSize(binding.width) + bf.block - 1) / bf.block) *
++                                  ((VkDeviceSize(binding.height) + bf.block - 1) / bf.block) * bf.bytes;
+         VkBuffer buffer = VK_NULL_HANDLE;
+         VkDeviceMemory memory = VK_NULL_HANDLE;
+         void* mapped = nullptr;
+@@ -985,6 +988,32 @@
+         }
+         const std::size_t texels = std::size_t(binding.width) * binding.height;
+         const auto* bytes = static_cast<const std::uint8_t*>(mapped);
++        if (bc7) {
++            // DDS_HEADER plus DDS_HEADER_DXT10, one BC7 mip and one array layer.
++            std::array<std::uint32_t, 37> header{};
++            header[0] = 0x20534444;  // DDS magic
++            header[1] = 124;
++            header[2] = 0x81007;  // CAPS | HEIGHT | WIDTH | PIXELFORMAT | LINEARSIZE
++            header[3] = binding.height;
++            header[4] = binding.width;
++            header[5] = static_cast<std::uint32_t>(size);
++            header[19] = 32;
++            header[20] = 4;
++            header[21] = 0x30315844;  // DX10
++            header[27] = 0x1000;
++            header[32] = binding.format == VK_FORMAT_BC7_SRGB_BLOCK ? 99 : 98;
++            header[33] = 3;  // D3D10_RESOURCE_DIMENSION_TEXTURE2D
++            header[35] = 1;
++            const auto name = std::string(prefix) + "_" + std::to_string(number) + ".dds";
++            std::ofstream file(*output_dir / name, std::ios::binary);
++            file.write(reinterpret_cast<const char*>(header.data()), sizeof(header));
++            file.write(reinterpret_cast<const char*>(bytes), static_cast<std::streamsize>(size));
++            file.close();
++            std::fprintf(stderr, "[rt] BC7 capture %s: %llu bytes, saved %u\n", name.c_str(),
++                         static_cast<unsigned long long>(size), unsigned(file.good()));
++            cleanup();
++            return;
++        }
+         std::vector<std::uint8_t> rgb(texels * 3);
+         double sum[3] = {0, 0, 0};
+         float peak = 0.0f;

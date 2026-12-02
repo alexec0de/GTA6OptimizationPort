@@ -239,9 +239,11 @@
      bool skipped = false;      // never built on request (LEONIDA_SKIP_COMPUTE): its dispatches are dropped
  };
  
-@@ -904,6 +905,7 @@
+@@ -904,6 +905,9 @@
      std::uint32_t samples = 1;  // rasterizationSamples; every bound attachment must have this count
      bool async_build = false;
++    bool loading_portrait = false;
++    std::function<std::uint32_t(std::uint32_t)> loading_texture;
      bool nonunit_vertex_divisor = false;  // an actual instance divisor > 1, not a zero-stride emulation
 +    std::uint32_t push_bytes = 144;
  };

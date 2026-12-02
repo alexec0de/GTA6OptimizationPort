@@ -1,0 +1,221 @@
+; Scaleform VTexTGDither: rows 0/1 transform POSITION, rows 2/3 generate UV.
+OpCapability Shader
+OpCapability Int64
+OpCapability PhysicalStorageBufferAddresses
+OpExtension "SPV_KHR_physical_storage_buffer"
+OpMemoryModel PhysicalStorageBuffer64 GLSL450
+OpEntryPoint Vertex %main "main" %pc %inColor %inPos %position %o0 %o1
+OpDecorate %inColor Location 0
+OpDecorate %inPos Location 1
+OpDecorate %position BuiltIn Position
+OpDecorate %o0 Location 0
+OpDecorate %o1 Location 1
+OpDecorate %registers ArrayStride 4
+OpDecorate %push Block
+OpMemberDecorate %push 0 Offset 0
+OpMemberDecorate %push 1 Offset 128
+OpMemberDecorate %push 2 Offset 132
+OpMemberDecorate %push 3 Offset 136
+OpMemberDecorate %push 4 Offset 140
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%uint = OpTypeInt 32 0
+%ulong = OpTypeInt 64 0
+%float = OpTypeFloat 32
+%v2 = OpTypeVector %float 2
+%v4 = OpTypeVector %float 4
+%u4 = OpTypeVector %uint 4
+%zero = OpConstant %uint 0
+%one = OpConstant %uint 1
+%two = OpConstant %uint 2
+%three = OpConstant %uint 3
+%eight = OpConstant %uint 8
+%sixteen = OpConstant %uint 16
+%count = OpConstant %uint 32
+%mask = OpConstant %uint 65535
+%strideMask = OpConstant %uint 16383
+%f0 = OpConstant %float 0
+%f1 = OpConstant %float 1
+%marker = OpConstant %uint 1447644483
+%lastReg = OpConstant %uint 30
+%k12 = OpConstant %uint 12
+%k13 = OpConstant %uint 13
+%k14 = OpConstant %uint 14
+%k15 = OpConstant %uint 15
+%k16 = OpConstant %uint 16
+%k17 = OpConstant %uint 17
+%k18 = OpConstant %uint 18
+%k19 = OpConstant %uint 19
+%k20 = OpConstant %uint 20
+%k21 = OpConstant %uint 21
+%k22 = OpConstant %uint 22
+%k23 = OpConstant %uint 23
+%k24 = OpConstant %uint 24
+%k25 = OpConstant %uint 25
+%k26 = OpConstant %uint 26
+%k27 = OpConstant %uint 27
+%off0 = OpConstant %ulong 0
+%off1 = OpConstant %ulong 16
+%off2 = OpConstant %ulong 32
+%off3 = OpConstant %ulong 48
+%b64 = OpConstant %ulong 64
+%b32 = OpConstant %ulong 32
+%bool = OpTypeBool
+%outside = OpConstantComposite %v4 %f1 %f1 %f1 %f0
+%zeros = OpConstantComposite %v4 %f0 %f0 %f0 %f0
+%registers = OpTypeArray %uint %count
+%push = OpTypeStruct %registers %uint %uint %uint %uint
+%pPush = OpTypePointer PushConstant %push
+%pWord = OpTypePointer PushConstant %uint
+%pDesc = OpTypePointer PhysicalStorageBuffer %u4
+%pRow = OpTypePointer PhysicalStorageBuffer %v4
+%input2 = OpTypePointer Input %v2
+%input4 = OpTypePointer Input %v4
+%output4 = OpTypePointer Output %v4
+%pc = OpVariable %pPush PushConstant
+%inColor = OpVariable %input4 Input
+%inPos = OpVariable %input2 Input
+%position = OpVariable %output4 Output
+%o0 = OpVariable %output4 Output
+%o1 = OpVariable %output4 Output
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%c = OpLoad %v4 %inColor
+%xy = OpLoad %v2 %inPos
+%tagPtr = OpAccessChain %pWord %pc %zero %lastReg
+%tag = OpLoad %uint %tagPtr
+%tagOK = OpIEqual %bool %tag %marker
+OpSelectionMerge %join None
+OpBranchConditional %tagOK %inline %memory
+%inline = OpLabel
+%ip12 = OpAccessChain %pWord %pc %zero %k12
+%iu12 = OpLoad %uint %ip12
+%if12 = OpBitcast %float %iu12
+%ip13 = OpAccessChain %pWord %pc %zero %k13
+%iu13 = OpLoad %uint %ip13
+%if13 = OpBitcast %float %iu13
+%ip14 = OpAccessChain %pWord %pc %zero %k14
+%iu14 = OpLoad %uint %ip14
+%if14 = OpBitcast %float %iu14
+%ip15 = OpAccessChain %pWord %pc %zero %k15
+%iu15 = OpLoad %uint %ip15
+%if15 = OpBitcast %float %iu15
+%ip16 = OpAccessChain %pWord %pc %zero %k16
+%iu16 = OpLoad %uint %ip16
+%if16 = OpBitcast %float %iu16
+%ip17 = OpAccessChain %pWord %pc %zero %k17
+%iu17 = OpLoad %uint %ip17
+%if17 = OpBitcast %float %iu17
+%ip18 = OpAccessChain %pWord %pc %zero %k18
+%iu18 = OpLoad %uint %ip18
+%if18 = OpBitcast %float %iu18
+%ip19 = OpAccessChain %pWord %pc %zero %k19
+%iu19 = OpLoad %uint %ip19
+%if19 = OpBitcast %float %iu19
+%ip20 = OpAccessChain %pWord %pc %zero %k20
+%iu20 = OpLoad %uint %ip20
+%if20 = OpBitcast %float %iu20
+%ip21 = OpAccessChain %pWord %pc %zero %k21
+%iu21 = OpLoad %uint %ip21
+%if21 = OpBitcast %float %iu21
+%ip22 = OpAccessChain %pWord %pc %zero %k22
+%iu22 = OpLoad %uint %ip22
+%if22 = OpBitcast %float %iu22
+%ip23 = OpAccessChain %pWord %pc %zero %k23
+%iu23 = OpLoad %uint %ip23
+%if23 = OpBitcast %float %iu23
+%ip24 = OpAccessChain %pWord %pc %zero %k24
+%iu24 = OpLoad %uint %ip24
+%if24 = OpBitcast %float %iu24
+%ip25 = OpAccessChain %pWord %pc %zero %k25
+%iu25 = OpLoad %uint %ip25
+%if25 = OpBitcast %float %iu25
+%ip26 = OpAccessChain %pWord %pc %zero %k26
+%iu26 = OpLoad %uint %ip26
+%if26 = OpBitcast %float %iu26
+%ip27 = OpAccessChain %pWord %pc %zero %k27
+%iu27 = OpLoad %uint %ip27
+%if27 = OpBitcast %float %iu27
+%inline0 = OpCompositeConstruct %v4 %if12 %if13 %if14 %if15
+%inline1 = OpCompositeConstruct %v4 %if16 %if17 %if18 %if19
+%inline2 = OpCompositeConstruct %v4 %if20 %if21 %if22 %if23
+%inline3 = OpCompositeConstruct %v4 %if24 %if25 %if26 %if27
+OpBranch %join
+%memory = OpLabel
+%hp0 = OpAccessChain %pWord %pc %one
+%hp1 = OpAccessChain %pWord %pc %two
+%heapLo = OpLoad %uint %hp0
+%heapHi = OpLoad %uint %hp1
+%lo64 = OpUConvert %ulong %heapLo
+%hi64 = OpUConvert %ulong %heapHi
+%shifted = OpShiftLeftLogical %ulong %hi64 %count
+%heap = OpBitwiseOr %ulong %lo64 %shifted
+%tp = OpAccessChain %pWord %pc %zero %eight
+%table32 = OpLoad %uint %tp
+%tableOffset = OpUConvert %ulong %table32
+%tableAddr = OpIAdd %ulong %heap %tableOffset
+%descriptorAddr = OpIAdd %ulong %tableAddr %b32
+%table = OpConvertUToPtr %pDesc %descriptorAddr
+%desc = OpLoad %u4 %table Aligned 4
+%dl = OpCompositeExtract %uint %desc 0
+%dh = OpCompositeExtract %uint %desc 1
+%records = OpCompositeExtract %uint %desc 2
+%dh16 = OpBitwiseAnd %uint %dh %mask
+%dl64 = OpUConvert %ulong %dl
+%dh64 = OpUConvert %ulong %dh16
+%high = OpShiftLeftLogical %ulong %dh64 %count
+%rawOffset = OpBitwiseOr %ulong %high %dl64
+%offset48 = OpShiftLeftLogical %ulong %rawOffset %sixteen
+%baseOffset = OpShiftRightArithmetic %ulong %offset48 %sixteen
+%base = OpIAdd %ulong %heap %baseOffset
+%step = OpShiftRightLogical %uint %dh %sixteen
+%stride = OpBitwiseAnd %uint %step %strideMask
+%raw = OpIEqual %bool %stride %zero
+%unit = OpSelect %uint %raw %one %stride
+%step64 = OpUConvert %ulong %unit
+%len64 = OpUConvert %ulong %records
+%bytes = OpIMul %ulong %step64 %len64
+%valid = OpUGreaterThanEqual %bool %bytes %b64
+OpSelectionMerge %done None
+OpBranchConditional %valid %draw %empty
+%draw = OpLabel
+%a0 = OpIAdd %ulong %base %off0
+%rp0 = OpConvertUToPtr %pRow %a0
+%r0 = OpLoad %v4 %rp0 Aligned 4
+%a1 = OpIAdd %ulong %base %off1
+%rp1 = OpConvertUToPtr %pRow %a1
+%r1 = OpLoad %v4 %rp1 Aligned 4
+%a2 = OpIAdd %ulong %base %off2
+%rp2 = OpConvertUToPtr %pRow %a2
+%r2 = OpLoad %v4 %rp2 Aligned 4
+%a3 = OpIAdd %ulong %base %off3
+%rp3 = OpConvertUToPtr %pRow %a3
+%r3 = OpLoad %v4 %rp3 Aligned 4
+OpBranch %done
+%empty = OpLabel
+OpBranch %done
+%done = OpLabel
+%mem0 = OpPhi %v4 %r0 %draw %zeros %empty
+%mem1 = OpPhi %v4 %r1 %draw %zeros %empty
+%mem2 = OpPhi %v4 %r2 %draw %zeros %empty
+%mem3 = OpPhi %v4 %r3 %draw %zeros %empty
+OpBranch %join
+%join = OpLabel
+%final0 = OpPhi %v4 %inline0 %inline %mem0 %done
+%final1 = OpPhi %v4 %inline1 %inline %mem1 %done
+%final2 = OpPhi %v4 %inline2 %inline %mem2 %done
+%final3 = OpPhi %v4 %inline3 %inline %mem3 %done
+%x = OpCompositeExtract %float %xy 0
+%y = OpCompositeExtract %float %xy 1
+%vertex = OpCompositeConstruct %v4 %x %y %f0 %f1
+%cx = OpDot %float %vertex %final0
+%cy = OpDot %float %vertex %final1
+%clip = OpCompositeConstruct %v4 %cx %cy %f0 %f1
+OpStore %position %clip
+OpStore %o0 %c
+%u = OpDot %float %vertex %final2
+%v = OpDot %float %vertex %final3
+%uv = OpCompositeConstruct %v4 %u %v %f0 %f1
+OpStore %o1 %uv
+OpReturn
+OpFunctionEnd

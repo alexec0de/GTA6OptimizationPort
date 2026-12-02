@@ -8,7 +8,7 @@
  #include <cstdlib>
  #include <cstring>
  #include <filesystem>
-@@ -1086,6 +1087,38 @@
+@@ -1086,6 +1087,46 @@
  
      // The module's words, or empty when <dir>/<name>.spv is missing or not SPIR-V.
      std::vector<std::uint32_t> spirv(const ShaderEntry& entry) const {
@@ -31,6 +31,14 @@
 +            } else if (entry.name == "VS_Bink_a55b8f10_Wrapped" || entry.name == "VS_Bink_47ebf39d_Wrapped") {
 +                static const auto video = load_menu("video.spv");
 +                if (!video.empty()) return video;
++            }
++            if (entry.name == "VTexTGDither_a43f54bc_Wrapped") {
++                static const auto portrait = load_menu("loading-portrait.spv");
++                if (!portrait.empty()) return portrait;
++            }
++            if (entry.name == "FTexTGEAlpha_a43f54bc_Wrapped") {
++                static const auto loading = load_menu("loading-texture.spv");
++                if (!loading.empty()) return loading;
 +            }
 +            if (entry.name == "%VVertexCxformEAlpha_dc4780ad_Wrapped") {
 +                static const auto single = load_menu("single.spv");

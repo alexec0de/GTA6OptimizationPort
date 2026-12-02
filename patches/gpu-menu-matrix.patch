@@ -1,6 +1,6 @@
 --- a/runtime/shims/d3d12_vulkan_device.cpp
 +++ b/runtime/shims/d3d12_vulkan_device.cpp
-@@ -8642,6 +8642,15 @@
+@@ -8642,6 +8642,33 @@
          // A lazy pipeline keeps where each stage's words come from, not the words or a module: build() makes them
          // again, the same way, and drops them once the pipeline exists.
          lazy_ = lazy_graphics_pipelines();
@@ -13,6 +13,24 @@
 +              ps_stage.entry->name == "%FVertexCxformEAlpha_dc4780ad_Wrapped") ||
 +             (vs_stage.entry->name == "_VBatchVertexCxformEAlpha_bc8bd7de_Wrapped" &&
 +              ps_stage.entry->name == "%FVertexCxformEAlpha_bc8bd7de_Wrapped"));
++        const char* menu_dir = std::getenv("GTA6_GPU_MENU_SHADERS");
++        if (menu_dir && *menu_dir && std::strcmp(menu_dir, "0") && device_.bindless && ps_stage.entry &&
++            ps_stage.entry->name == "FTexTGEAlpha_a43f54bc_Wrapped") {
++            graphics_.loading_portrait = vs_stage.entry && vs_stage.entry->name == "VTexTGDither_a43f54bc_Wrapped";
++            graphics_.loading_texture = [set = device_.bindless.get()](std::uint32_t table) {
++                std::uint32_t words[8]{};
++                const bool readable = table && leonida::fsdraw::arena_words(table, words, 8);
++                const auto index = readable ? set->table().lookup(words) : 0u;
++                const auto address = ((std::uint64_t(words[1] & 255u) << 32) | words[0]) << 8;
++                leonida::fsdraw::state().ui_texture_address.store(address, std::memory_order_relaxed);
++                static std::atomic<unsigned> samples{0};
++                const auto n = ++samples;
++                if (n <= 8 || (n & (n - 1)) == 0)
++                    std::fprintf(stderr, "[rt] loading texture %u: table 0x%x, texture 0x%llx, index %u\n",
++                                 n, table, static_cast<unsigned long long>(address), index);
++                return index;
++            };
++        }
          depth24_bias_ = depth24_bias;
          rgba4_mask_ = packed_color_mask;
          // A stage that declares a storage image or buffer it may write needs a device feature outside compute

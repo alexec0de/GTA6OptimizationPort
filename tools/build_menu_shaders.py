@@ -45,6 +45,8 @@ modules = {
     "single": vertex.replace("; TRANSFORM_INDEX", "%row = OpCopyObject %uint %zero"),
     "batch": vertex.replace("; TRANSFORM_INDEX", batch),
     "color": (sources / "menu.frag.spvasm").read_text(),
+    "loading-portrait": (sources / "loading-portrait.vert.spvasm").read_text(),
+    "loading-texture": (sources / "loading-texture.frag.spvasm").read_text(),
 }
 
 
