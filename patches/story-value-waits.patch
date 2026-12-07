@@ -20,7 +20,20 @@
          const std::uint8_t need = wait.wide ? 8 : 4;
          for (const WriteGroup& group : writes_)
              for (const Write& write : group.writes)
-@@ -542,6 +548,9 @@
+@@ -526,10 +532,11 @@
+         bool met;            // a wait for it was met once (in time or late): it keeps the full timeout when every
+                              // wait is demoted
+         std::uint64_t used;  // use_clock_ at its last use
++        unsigned observed_ms = 0;  // longest observed time to satisfy this address, including late completions
+     };
+     struct Late {
+         Wait wait;
+-        Clock::time_point until;
++        Clock::time_point since, until;
+     };
+ 
+     Pump() {
+@@ -542,6 +549,9 @@
              const unsigned long parsed = std::strtoul(text, nullptr, 10);
              if (parsed > 0 && parsed < 600000) timeout = static_cast<unsigned>(parsed);
          }
@@ -30,16 +43,77 @@
          timeout_ms_.store(timeout, std::memory_order_relaxed);
      }
  
-@@ -912,7 +921,7 @@
+@@ -602,7 +612,8 @@
+             stall_logged_ = false;
+             return;
+         }
+-        const std::uint64_t ms = GetTickCount64() - since;
++        const auto now = GetTickCount64();
++        const std::uint64_t ms = now >= since ? now - since : 0;
+         if (ms < kStallMs || stall_logged_) return;
+         stall_logged_ = true;
+         bump(counters().release_stalls);
+@@ -907,24 +918,37 @@
+     void start_gate(Gate& gate, Clock::time_point now) {
+         const unsigned full = timeout_ms_.load(std::memory_order_relaxed);
+         bool cut_short = false, unknown = false;
++        unsigned budget = kDemotedTimeoutMs;
+         for (const Wait& wait : gate.waits) {
+             const Streak* streak = find_streak(wait.address);
              if (streak && streak->timeouts >= kDemoteAfter) cut_short = true;
              if (!streak || !streak->met) unknown = true;
-         }
+-        }
 -        cut_short = (cut_short || (demoted_ && unknown)) && kDemotedTimeoutMs < full;
-+        cut_short = !full_waits_ && (cut_short || (demoted_ && unknown)) && kDemotedTimeoutMs < full;
++            if (streak) budget = std::max(budget, streak->observed_ms);
++        }
++        cut_short = !full_waits_ && (cut_short || (demoted_ && unknown)) && budget < full;
          if (cut_short) bump(counters().gates_short);
          gate.started = true;
          gate.cut_short = cut_short;
-@@ -975,7 +984,7 @@
+         gate.since = now;
+-        gate.deadline = now + std::chrono::milliseconds(cut_short ? kDemotedTimeoutMs : full);
++        gate.deadline = now + std::chrono::milliseconds(cut_short ? budget : full);
+     }
+ 
+     // A wait for `address` was met (in time, or late): the address has met history and its timeouts in a row end.
+     // Called with mutex_ held.
+-    void note_met(std::uint64_t address) {
++    void note_met(std::uint64_t address, Clock::time_point since) {
+         Streak* streak = find_streak(address);
+         if (!streak) streak = add_streak(address);
++        const unsigned full = timeout_ms_.load(std::memory_order_relaxed);
++        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - since).count();
++        // Leave one poll after the observed completion instead of reverting to 4 ms on the next demotion.
++        const unsigned budget = static_cast<unsigned>(std::min<std::int64_t>(full, elapsed + 1 + kPollMs));
++        if (budget > std::max(kDemotedTimeoutMs, streak->observed_ms)) {
++            static std::atomic<unsigned> reports{0};
++            if (reports.fetch_add(1, std::memory_order_relaxed) < 16)
++                std::fprintf(stderr, "[rt] WaitValue: observed completion at 0x%llx, short deadline now %u ms\n",
++                             static_cast<unsigned long long>(address), budget);
++        }
++        streak->observed_ms = std::max(streak->observed_ms, budget);
+         streak->met = true;
+         streak->timeouts = 0;
+     }
+@@ -948,7 +972,7 @@
+         for (auto it = late_.begin(); it != late_.end();) {
+             if (met_now(it->wait)) {
+                 bump(counters().late_met);
+-                note_met(it->wait.address);
++                note_met(it->wait.address, it->since);
+                 it = late_.erase(it);
+             } else if (now >= it->until) {
+                 it = late_.erase(it);
+@@ -963,7 +987,7 @@
+         if (met) {
+             bump(counters().gates_met);
+             timeouts_in_a_row_ = 0;
+-            for (const Wait& wait : gate.waits) note_met(wait.address);
++            for (const Wait& wait : gate.waits) note_met(wait.address, gate.since);
+             if (gate.cut_short && !gate.waits.empty()) lift_demotion(gate.waits.front().address);
+             if (logged_met_ < 4) {  // the first few, to show the model at work in a boot log
+                 ++logged_met_;
+@@ -975,12 +999,12 @@
          }
          bump(counters().gates_timed_out);
          const unsigned full = timeout_ms_.load(std::memory_order_relaxed);
@@ -48,7 +122,21 @@
              demoted_ = true;
              bump(counters().demotions);
              static std::atomic<unsigned> logged{0};
-@@ -995,7 +1004,12 @@
+             if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
+-                std::fprintf(stderr, "[rt] d3d12_xs: %u waits in a row timed out: every wait gets %u ms until one "
++                std::fprintf(stderr, "[rt] d3d12_xs: %u waits in a row timed out: short deadlines start at %u ms until one "
+                                      "cut short is met (addresses met before keep %u ms)\n", timeouts_in_a_row_,
+                              kDemotedTimeoutMs, full);
+         }
+@@ -988,14 +1012,19 @@
+         for (const Wait& wait : gate.waits) {
+             if (met_now(wait)) continue;
+             if (gate.cut_short && !watched && late_.size() < kMaxLate) {
+-                late_.push_back({wait, gate.since + std::chrono::milliseconds(full)});
++                late_.push_back({wait, gate.since, gate.since + std::chrono::milliseconds(full)});
+                 watched = true;
+             }
+             Streak* streak = find_streak(wait.address);
              if (!streak) streak = add_streak(wait.address);
              ++streak->timeouts;
              std::uint64_t now = 0;
@@ -62,7 +150,13 @@
              if (!streak->logged) {
                  streak->logged = true;
                  static std::atomic<unsigned> addresses{0};
-@@ -1008,7 +1022,7 @@
+@@ -1003,17 +1032,17 @@
+                     std::fprintf(stderr,
+                                  "[rt] d3d12_xs: a queue stood %u ms at a wait for 0x%llx (%u-bit, comparison %u, "
+                                  "reference 0x%llx, memory 0x%llx); it runs on (logged once per address)\n",
+-                                 gate.cut_short ? kDemotedTimeoutMs : full,
++                                 static_cast<unsigned>(std::chrono::duration_cast<std::chrono::milliseconds>(gate.deadline - gate.since).count()),
+                                  static_cast<unsigned long long>(wait.address), wait.wide ? 64u : 32u,
                                   wait.comparison, static_cast<unsigned long long>(wait.reference),
                                   static_cast<unsigned long long>(now));
              }
@@ -70,8 +164,16 @@
 +            if (!full_waits_ && streak->timeouts == kDemoteAfter) {
                  static std::atomic<unsigned> demoted{0};
                  if (demoted.fetch_add(1, std::memory_order_relaxed) < 16)
-                     std::fprintf(stderr, "[rt] d3d12_xs: the wait for 0x%llx timed out %u times in a row; it gets "
-@@ -1024,6 +1038,17 @@
+-                    std::fprintf(stderr, "[rt] d3d12_xs: the wait for 0x%llx timed out %u times in a row; it gets "
+-                                         "%u ms until it is met again\n",
+-                                 static_cast<unsigned long long>(wait.address), kDemoteAfter, kDemotedTimeoutMs);
++                    std::fprintf(stderr, "[rt] d3d12_xs: the wait for 0x%llx timed out %u times in a row; its shortened deadline is "
++                                         "at least %u ms\n",
++                                 static_cast<unsigned long long>(wait.address), kDemoteAfter, std::max(kDemotedTimeoutMs, streak->observed_ms));
+             }
+         }
+     }
+@@ -1024,6 +1053,17 @@
      HANDLE timer_ = nullptr;
      HANDLE thread_ = nullptr;
      HANDLE releaser_ = nullptr;
@@ -89,44 +191,3 @@
      std::atomic<unsigned> timeout_ms_{200};
      std::deque<WriteGroup> writes_;
      std::deque<Gate> gates_;
---- a/runtime/shims/d3d12_vulkan_device.cpp
-+++ b/runtime/shims/d3d12_vulkan_device.cpp
-@@ -12740,6 +12740,21 @@
-         entry->memory.check(0, check_pages_before_read(),
-                             [&] { return probe_title_memory(entry->cpu, span, false); });
-         title_stats_.unreadable += entry->memory.pending();
-+        if (entry->memory.pending()) {
-+            static std::atomic<unsigned> pending_samples{0};
-+            const auto sample = pending_samples.fetch_add(1, std::memory_order_relaxed) + 1;
-+            if (sample <= 8 || (sample & (sample - 1)) == 0) {
-+                MEMORY_BASIC_INFORMATION info{};
-+                std::uintptr_t at = 0;
-+                const bool readable = leonida::texture_memory_readable(entry->cpu, span, nullptr, &at);
-+                VirtualQuery(reinterpret_cast<const void*>(at), &info, sizeof(info));
-+                std::fprintf(stderr, "[rt] slot-70 pending texture #%u: gpu 0x%llx cpu 0x%llx span %llu "
-+                             "format %u layout 0x%x reprobe readable %d offset 0x%llx region state 0x%lx protect 0x%lx size %zu\n",
-+                             sample, address, static_cast<unsigned long long>(entry->cpu), span,
-+                             unsigned(d.format), unsigned(d.layout), int(readable), static_cast<unsigned long long>(at - entry->cpu),
-+                             info.State, info.Protect, info.RegionSize);
-+            }
-+        }
-         // The image takes the view's format too when the element is the same size (five-star-recomp does the same);
-         // views in other formats of the same description add theirs (place_title_view).
-         const auto add = [&](DXGI_FORMAT f) {
---- a/runtime/src/title_texture_memory.h
-+++ b/runtime/src/title_texture_memory.h
-@@ -32,10 +32,13 @@
- using TexturePageCommitter = bool (*)(const void*, std::size_t);
- 
- // Check the whole footprint. A committed first page says nothing about a streamed mip farther on.
--inline bool texture_memory_readable(std::uintptr_t base, std::uint64_t size, TexturePageCommitter commit = nullptr) {
-+inline bool texture_memory_readable(std::uintptr_t base, std::uint64_t size, TexturePageCommitter commit = nullptr,
-+                                    std::uintptr_t* probe_address = nullptr) {
-+    if (probe_address) *probe_address = base;
-     if (!base || !size || size > (std::numeric_limits<std::uintptr_t>::max)() - base) return false;
-     const auto end = base + size;
-     for (auto at = base; at < end;) {
-+        if (probe_address) *probe_address = at;
-         MEMORY_BASIC_INFORMATION region{};
-         const auto* address = reinterpret_cast<const void*>(at);
-         if (!VirtualQuery(address, &region, sizeof(region))) return false;

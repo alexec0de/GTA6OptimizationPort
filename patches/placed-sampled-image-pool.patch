@@ -1,0 +1,119 @@
+--- a/runtime/src/vulkan_title_image_pool.h
++++ b/runtime/src/vulkan_title_image_pool.h
+@@ -26,9 +26,9 @@
+         if (memory) free_memory(device, memory, nullptr);
+     }
+ 
+-    bool take(std::uint32_t& slot) {
++    bool take(std::uint32_t& slot, bool allow_reuse) {
+         std::lock_guard lock(mutex);
+-        if (!returned.empty()) {
++        if (allow_reuse && !returned.empty()) {
+             slot = returned.back();
+             returned.pop_back();
+         } else if (allocated < capacity) {
+@@ -68,7 +68,7 @@
+     template<class Allocate>
+     std::unique_ptr<PooledTitleImage> bind(VkDevice device, VkImage image, const VkMemoryRequirements& req,
+                                            PFN_vkBindImageMemory bind_image, PFN_vkDestroyImage destroy_image,
+-                                           PFN_vkFreeMemory free_memory, Allocate allocate) {
++                                           PFN_vkFreeMemory free_memory, Allocate allocate, bool allow_reuse = true) {
+         constexpr VkDeviceSize largest_slot = VkDeviceSize{2} << 20;
+         const VkDeviceSize needed = std::max(req.size, req.alignment);
+         if (!needed || needed > largest_slot || !req.memoryTypeBits) return {};
+@@ -82,7 +82,7 @@
+         std::erase_if(pages, [](const auto& page) { return page.expired(); });
+         for (const auto& weak : pages) {
+             auto page = weak.lock();
+-            if (page && (req.memoryTypeBits & (1u << page->type)) && page->take(allocation->slot)) {
++            if (page && (req.memoryTypeBits & (1u << page->type)) && page->take(allocation->slot, allow_reuse)) {
+                 allocation->page = std::move(page);
+                 break;
+             }
+@@ -93,10 +93,16 @@
+             page->free_memory = free_memory;
+             page->capacity = static_cast<std::uint32_t>(page_size / stride);
+             page->returned.reserve(page->capacity);
+-            page->memory = allocate(page_size, page->type);
++            // Do not reserve the unused tail of a page. Under pressure, try a smaller shared page
++            // before falling back to the caller's single-image allocation.
++            page->memory = allocate(stride * page->capacity, page->type);
++            if (!page->memory && page->capacity >= 4) {
++                page->capacity /= 2;
++                page->memory = allocate(stride * page->capacity, page->type);
++            }
+             if (!page->memory) return {};
+             pages.push_back(page);
+-            page->take(allocation->slot);
++            page->take(allocation->slot, allow_reuse);
+             allocation->page = std::move(page);
+         }
+         if (bind_image(device, image, allocation->page->memory, stride * allocation->slot) != VK_SUCCESS) return {};
+--- a/runtime/shims/d3d12_vulkan_device.cpp
++++ b/runtime/shims/d3d12_vulkan_device.cpp
+@@ -6694,7 +6694,10 @@
+             return !(GetEnvironmentVariableW(L"LEONIDA_TITLE_IMAGE_POOL", value, 2) == 1 && value[0] == L'0');
+         }();
+         VkMemoryDedicatedRequirements dedicated{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS};
+-        if (stream && pool_images && device_.bound_image_requirements) {
++        // A placed sampled texture may be read before an upload: only give it a virgin slot.
++        const bool sampled_placement = desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
++                                       desc_.Flags == D3D12_RESOURCE_FLAG_NONE && desc_.SampleDesc.Count == 1;
++        if ((stream || sampled_placement) && pool_images && device_.bound_image_requirements) {
+             VkImageMemoryRequirementsInfo2 query{VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2};
+             query.image = image_;
+             VkMemoryRequirements2 result{VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
+@@ -6709,7 +6712,7 @@
+                         auto page = pool_requirements;
+                         page.size = size;
+                         return device_.allocate(page, 0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, nullptr, false, &type);
+-                    });
++                    }, stream);
+                 if (pooled_image_) memory_flags_ = device_.memory.memoryTypes[pooled_image_->page->type].propertyFlags;
+             }
+         } else {
+--- a/runtime/test/vulkan_title_image_pool_test.cpp
++++ b/runtime/test/vulkan_title_image_pool_test.cpp
+@@ -7,7 +7,7 @@
+ namespace {
+ unsigned allocated, freed, destroyed, next_type;
+ bool fail_alloc, fail_bind;
+-VkDeviceSize last_offset;
++VkDeviceSize last_offset, max_allocation = ~VkDeviceSize{0};
+ VKAPI_ATTR VkResult VKAPI_CALL bind_image(VkDevice, VkImage, VkDeviceMemory, VkDeviceSize offset) {
+     last_offset = offset;
+     return fail_bind ? VK_ERROR_OUT_OF_DEVICE_MEMORY : VK_SUCCESS;
+@@ -21,13 +21,13 @@
+     leonida::TitleImagePool pool;
+     VkMemoryRequirements req{800, 2048, 1};
+     unsigned next_image = 0;
+-    const auto make = [&] {
++    const auto make = [&](bool allow_reuse = true) {
+         const auto image = (VkImage)(std::uintptr_t(++next_image));
+         return pool.bind(VK_NULL_HANDLE, image, req, bind_image, destroy_image, free_memory,
+-                         [](VkDeviceSize, std::uint32_t& type) {
++                         [](VkDeviceSize bytes, std::uint32_t& type) {
+                              type = next_type;
+-                             return fail_alloc ? VkDeviceMemory{} : (VkDeviceMemory)(std::uintptr_t(++allocated));
+-                         });
++                             return (fail_alloc || bytes > max_allocation) ? VkDeviceMemory{} : (VkDeviceMemory)(std::uintptr_t(++allocated));
++                         }, allow_reuse);
+     };
+     auto a = make();
+     CHECK(a && last_offset == 0);
+@@ -67,5 +67,15 @@
+     a = make(); b = make();
+     CHECK(a && b && a->page == b->page && last_offset % req.alignment == 0);
+     CHECK(last_offset >= req.size && last_offset <= req.size + req.size / 8);
++    a.reset(); b.reset();
++    req = {1572864, 65536, 2};
++    max_allocation = 2 * req.size;
++    a = make(false); b = make(false);
++    CHECK(a && b && a->page == b->page && b->slot == 1);
++    a.reset();
++    auto fresh = make(false);
++    CHECK(fresh && fresh->page != b->page);
++    auto streamed = make();
++    CHECK(streamed && streamed->page == b->page && streamed->slot == 0);
+     std::puts("title image pool alignment, type separation, retirement, reuse and fallback OK");
+ }

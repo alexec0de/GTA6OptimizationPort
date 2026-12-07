@@ -1,0 +1,72 @@
+--- a/runtime/shims/xmem.cpp
++++ b/runtime/shims/xmem.cpp
+@@ -1344,14 +1344,20 @@
+ }
+ 
+ // Snapshot the history under the shared lock. Write the stack buffer after releasing it.
+-DWORD describe_read(char* line, uintptr_t pc, uintptr_t at, const MEMORY_BASIC_INFORMATION& seen) {
+-
+-    char* out = append_number(append_text(line, "[rt] xmem: title read fault at t+"), pc - kTitleImage, true);
++DWORD describe_read(char* line, uintptr_t pc, uintptr_t at, const MEMORY_BASIC_INFORMATION& seen,
++                    const char* label = "[rt] xmem: title read fault at t+", bool show_view = false) {
++    char* out = append_number(append_text(line, label), pc - kTitleImage, true);
+     out = append_number(append_text(out, " on "), at, true);
+     out = append_number(append_text(out, " state "), seen.State, true);
+     out = append_number(append_text(out, " protect "), seen.Protect, true);
+     out = append_number(append_text(out, " type "), seen.Type, true);
+     out = append_number(append_text(out, " allocation "), reinterpret_cast<uintptr_t>(seen.AllocationBase), true);
++    if (show_view) {
++        uintptr_t base = 0;
++        const auto* view = covering_view(at, base);
++        out = append_text(out, !view ? ", no XMem view" : view->zero ? ", planted zero page" : ", physical view");
++        if (view) out = append_number(append_text(out, " mapped tick_ms "), view->tick, false);
++    }
+     out = describe_twin(out, at);
+     const auto n = g_unmap_count;
+     out = append_number(append_text(out, ", unmaps "), n, false);
+@@ -1576,7 +1582,7 @@
+     PageCommit result;
+     FaultWhere where = kNoReservation;
+     MEMORY_BASIC_INFORMATION seen{};  // the page as the decision saw it
+-    char read_note[1024];
++    char read_note[3072];
+     DWORD read_note_size = 0;
+     bool plant_read = false, promote = false;
+     bool queried = false;
+@@ -1600,6 +1606,36 @@
+             if (access == 0 && result == PageCommit::not_ours && title_code(pc)) {
+                 if (!queried) queried = VirtualQuery(reinterpret_cast<const void*>(accessed), &seen, sizeof(seen)) != 0;
+                 read_note_size = describe_read(read_note, pc, accessed, seen);
++                // For these two null reads the dump identifies the object or list node holding the null field.
++                if (!accessed && info->ContextRecord &&
++                    (pc == kTitleImage + 0x4e683d6 || pc == kTitleImage + 0x4e8f481)) {
++                    const uintptr_t receiver = pc == kTitleImage + 0x4e683d6 ? info->ContextRecord->Rcx : info->ContextRecord->Rbx;
++                    MEMORY_BASIC_INFORMATION object_region{};
++                    if (receiver && VirtualQuery(reinterpret_cast<const void*>(receiver), &object_region, sizeof(object_region)))
++                        read_note_size += describe_read(read_note + read_note_size, pc, receiver, object_region,
++                                                       "[rt] xmem: object at null virtual call t+", true);
++                }
++                // The retail story loop reads owner = *RSI, then object = owner->items[R14].
++                // Its minidump can omit both mapped pages. Query them while XMem mappings are locked.
++                if (accessed == 12 && pc == kTitleImage + 0x7b8d4a && info->ContextRecord) {
++                    const auto& regs = *info->ContextRecord;
++                    uintptr_t owner{}, items{};
++                    const auto read_ptr = [](uintptr_t address, uintptr_t& value) {
++                        SIZE_T got{};
++                        return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<void*>(address),
++                                                 &value, sizeof(value), &got) && got == sizeof(value);
++                    };
++                    const auto describe = [&](uintptr_t address, const char* label) {
++                        MEMORY_BASIC_INFORMATION region{};
++                        if (VirtualQuery(reinterpret_cast<void*>(address), &region, sizeof(region)))
++                            read_note_size += describe_read(read_note + read_note_size, pc, address, region, label, true);
++                    };
++                    if (read_ptr(regs.Rsi, owner) && owner && owner <= UINTPTR_MAX - 0x38) {
++                        describe(owner, "[rt] xmem: story array owner t+");
++                        if (read_ptr(owner + 0x38, items) && items && regs.R14 <= (UINTPTR_MAX - items) / sizeof(items))
++                            describe(items + regs.R14 * sizeof(items), "[rt] xmem: story array entry t+");
++                    }
++                }
+                 plant_read = where == kInWindow && g_pool_zero_pages;
+             }
+             if (where != kNoReservation) fault_race_point(rt::xmem::kFaultDecided);

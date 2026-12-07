@@ -1,0 +1,99 @@
+--- /dev/null
++++ b/runtime/src/descriptor_first_slot.h
+@@ -0,0 +1,33 @@
++#pragma once
++#include <windows.h>
++#include <atomic>
++#include <cstdint>
++#include <cstdio>
++
++namespace leonida::descriptor_first_slot {
++// The descriptor pool seen in the 1.0.2.1 allocator crashes.
++inline constexpr std::uint64_t pool_bytes = 1245184ull * 32;
++inline std::atomic<std::uintptr_t> base{0};
++
++inline void note(std::uintptr_t dest, const char* operation) {
++    if (!dest || dest != base.load(std::memory_order_relaxed)) return;
++    std::uint32_t words[4]{};
++    SIZE_T got = 0;
++    if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<void*>(dest), words, sizeof words, &got) ||
++        got != sizeof words) return;
++    static std::atomic<unsigned> samples{0};
++    const unsigned n = ++samples;
++    if (n > 32 && (n & (n - 1))) return;
++    void* frames[12]{};
++    const auto count = CaptureStackBackTrace(1, 12, frames, nullptr);
++    char stack[256]{};
++    std::size_t used = 0;
++    for (unsigned i = 0; i < count; ++i) {
++        const int length = std::snprintf(stack + used, sizeof(stack) - used, " %p", frames[i]);
++        if (length <= 0 || static_cast<std::size_t>(length) >= sizeof(stack) - used) break;
++        used += static_cast<std::size_t>(length);
++    }
++    std::fprintf(stderr, "[rt] descriptor slot zero #%u %s at %p: %08x %08x %08x %08x stack%s\n",
++                 n, operation, reinterpret_cast<void*>(dest), words[0], words[1], words[2], words[3], stack);
++}
++}
+--- a/runtime/shims/d3d12_vulkan_device.cpp
++++ b/runtime/shims/d3d12_vulkan_device.cpp
+@@ -62,6 +62,7 @@
+ #include "../src/spirv_stores.h"
+ #include "../src/title_va_alias.h"
+ #include "../src/console_heap_vsharp_slots.h"
++#include "../src/descriptor_first_slot.h"
+ #include "../src/title_window_plan.h"
+ #include "../src/vulkan_present.h"
+ #include "../src/vulkan_device_filter.h"
+@@ -3304,6 +3305,8 @@
+         VkDeviceSize bytes = 0;
+         std::uint64_t shader_va = 0;  // where shaders read it
+         VkDeviceSize guard = 0;
++        std::uint32_t first_word = 0;
++        unsigned first_changes = 0;
+         bool resource_heap = false;
+         bool imported = false;
+         std::uint8_t* copy = nullptr;  // writable GPU mirror of the console heap
+@@ -3766,6 +3779,8 @@
+             heap->pages = make_shadow_pages(reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(console_va)),
+                                             heap->input, std::size_t(bytes));
+         }
++        if (heap->resource_heap && bytes == leonida::descriptor_first_slot::pool_bytes)
++            leonida::descriptor_first_slot::base.store(console_va, std::memory_order_relaxed);
+         shader_va = heap->shader_va;
+         if (shader_va != console_va) console_heap_ranges().add(console_va, bytes, shader_va);
+         const bool imported = heap->imported;
+@@ -3803,6 +3818,8 @@
+     }
+ 
+     void remove_console_heap(std::uint64_t console_va) {
++        auto expected = static_cast<std::uintptr_t>(console_va);
++        leonida::descriptor_first_slot::base.compare_exchange_strong(expected, 0, std::memory_order_relaxed);
+         std::unique_ptr<ConsoleHeap> heap;
+         {
+             std::lock_guard lock(console_heap_mutex);
+@@ -5418,6 +5435,7 @@
+     UINT count;
+     const char* what;
+     ~ProbeApiWrite() {
++        leonida::descriptor_first_slot::note(ptr, what);
+         state.probe_api(ptr, count, what);
+         state.probe_view(what, ptr, count);
+     }
+@@ -12123,6 +12141,7 @@
+             ++stats.asked[{d.format, d.layout, d.dimension, d.mips}];
+             const std::uint64_t refusals = stats.refusals;
+             written = place_title_view(d, words, srv, address, destination);
++            leonida::descriptor_first_slot::note(destination.ptr, "placed SRV");
+             if (texture_probe())
+                 std::fprintf(stderr, "[rt] texture-probe: SRV dest %llx va %llx %llux%ux%u fmt %u view %u mips %u ok %u\n",
+                              (unsigned long long)destination.ptr, (unsigned long long)address, (unsigned long long)d.width,
+--- a/runtime/shims/d3d12_xs_device.cpp
++++ b/runtime/shims/d3d12_xs_device.cpp
+@@ -68,6 +68,7 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include "../src/descriptor_first_slot.h"
+ #include <intrin.h>  // _ReturnAddress: slot 61 serves a console caller differently from a host one
+ #include <iterator>
+ #include <limits>

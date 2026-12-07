@@ -77,9 +77,9 @@ index bb46467..b6f05c1 100644
 +  // Allow small predictor errors in lossy graphics, while validating every stream symbol.
 +  const bool approximate_bptc = approximate_graphics && codec >= 6 && allow_fitted && history;
 +  if (approximate_bptc)
-+    coverage.limit = max(coverage.limit, output.size() / block_size / 32);
++    coverage.limit = max(coverage.limit, output.size() / block_size / 8);
 +  coverage.approximate_bc6 = approximate_bptc && codec == 6;
-+  if (coverage.approximate_bc6) coverage.limit = max(coverage.limit, output.size() / block_size / 8);
++  // Count each BC7 block with an approximated anchor or shared p-bit once.
 +  // Missing predictor precision affects color accuracy, not the structure of a BPTC block.
 +  coverage.missing_limit = approximate_bptc
 +                               ? output.size() / block_size : coverage.limit;

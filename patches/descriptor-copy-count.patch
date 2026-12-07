@@ -1,0 +1,98 @@
+--- a/runtime/shims/d3d12_xs_device.cpp
++++ b/runtime/shims/d3d12_xs_device.cpp
+@@ -4459,8 +4459,26 @@
+         return;
+     }
+     self->real->CopyDescriptors(num_dest, dest_out, dest_sizes, num_src, src_out, src_sizes, type);
+-    for (UINT i = 0; dest_starts && i < num_dest; ++i)
+-        local_write_through(self, dest_starts[i], dest_sizes ? dest_sizes[i] : 1);
++    // The device copy stops when either side runs out. Mirroring the rest of a
++    // destination range would publish stale descriptors over title-owned slots.
++    std::uint64_t available = 0;
++    for (UINT i = 0; src_starts && i < num_src; ++i)
++        if (src_starts[i].ptr) available += src_sizes ? src_sizes[i] : 1;
++    for (UINT i = 0; dest_starts && i < num_dest; ++i) {
++        if (!dest_starts[i].ptr) continue;
++        const UINT requested = dest_sizes ? dest_sizes[i] : 1;
++        const auto copied = std::min<std::uint64_t>(requested, available);
++        if (copied) local_write_through(self, dest_starts[i], static_cast<SIZE_T>(copied));
++        if (copied < requested) {
++            static std::atomic<unsigned> reports{0};
++            if (reports.fetch_add(1, std::memory_order_relaxed) < 8)
++                std::fprintf(stderr, "[rt] CopyDescriptors: source exhausted, mirrored %llu of %u slots at 0x%llx\n",
++                             static_cast<unsigned long long>(copied), requested,
++                             static_cast<unsigned long long>(dest_starts[i].ptr));
++            break;
++        }
++        available -= copied;
++    }
+ }
+ 
+ void proxy_copy_descriptors_simple(DeviceProxy* self, UINT num_descriptors, D3D12_CPU_DESCRIPTOR_HANDLE dest_start,
+--- a/runtime/test/xs_proxy_mock_test.cpp
++++ b/runtime/test/xs_proxy_mock_test.cpp
+@@ -88,7 +88,7 @@
+ constexpr std::uint64_t kFenceHandle = 0x1000, kResourceHandle = 0x2000;  // the handles the mock device opens
+ constexpr std::uint64_t kCompletedValue = 7;                            // what a mock fence's slot 8 returns
+ constexpr UINT kHeapMarker = 0x26262626;  // the VisibleNodeMask a mock device's slot 26 answers
+-constexpr SIZE_T kMockHeapCpuStart = 0x55550000ull;
++SIZE_T kMockHeapCpuStart = 0x55550000ull;
+ constexpr UINT64 kMockHeapGpuStart = 0x66660000ull;
+ constexpr UINT kMockDescriptorInc = 32;
+ // {5d1e0c4a-2b7f-4e61-9a3d-8c4b2f1e6a70}: an interface the mock queue implements that the proxy does not model.
+@@ -3249,7 +3249,13 @@
+     void* device = nullptr;
+     EXPECT(SUCCEEDED(xs::create_device_proxy(reinterpret_cast<ID3D12Device*>(real), __uuidof(ID3D12Device), &device)));
+ 
+-    constexpr SIZE_T kCustomBase = 0x77770000ull;
++    alignas(32) std::uint8_t device_slots[8 * kMockDescriptorInc]{};
++    auto* title_slots = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, sizeof(device_slots),
++                                                                MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
++    EXPECT(title_slots);
++    const SIZE_T previous_start = kMockHeapCpuStart;
++    kMockHeapCpuStart = reinterpret_cast<SIZE_T>(device_slots);
++    const SIZE_T kCustomBase = reinterpret_cast<SIZE_T>(title_slots);
+     g_heap_hook.next_ptr = reinterpret_cast<void*>(kCustomBase);
+     D3D12_DESCRIPTOR_HEAP_DESC desc{};
+     desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+@@ -3300,6 +3306,31 @@
+         EXPECT(real->array[24][0] == kMockHeapCpuStart + off7 && real->array[24][1] == 0x99990000ull);
+     }
+ 
++    // The device has one source slot. Only the first destination slot may be mirrored.
++    std::memset(device_slots, 0x42, sizeof(device_slots));
++    std::memset(title_slots, 0x37, sizeof(device_slots));
++    D3D12_CPU_DESCRIPTOR_HANDLE dst{ kCustomBase }, src{ kCustomBase + off7 };
++    UINT dst_count = 3;
++    static_cast<ID3D12Device*>(device)->CopyDescriptors(1, &dst, &dst_count, 1, &src, nullptr,
++                                                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
++    for (SIZE_T i = 0; i < sizeof(device_slots); ++i)
++        EXPECT(title_slots[i] == (i < kMockDescriptorInc ? 0x42 : 0x37));
++
++    // A genuinely read-only page stays untouched. A tracker-owned page accepts the mirrored write.
++    DWORD previous_protection{};
++    EXPECT(VirtualProtect(title_slots, sizeof(device_slots), PAGE_READONLY, &previous_protection));
++    device_slots[0] = 0x54;
++    auto* api = static_cast<ID3D12Device*>(device);
++    api->CopyDescriptorsSimple(1, dst, src, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
++    EXPECT(title_slots[0] == 0x42);
++    leonida::kernel_writes::set_opener([](std::uintptr_t begin, std::uintptr_t end) {
++        DWORD old{};
++        VirtualProtect(reinterpret_cast<void*>(begin), end - begin, PAGE_READWRITE, &old);
++    });
++    api->CopyDescriptorsSimple(1, dst, src, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
++    leonida::kernel_writes::set_opener(nullptr);
++    EXPECT(title_slots[0] == 0x54 && title_slots[kMockDescriptorInc] == 0x37);
++
+     // Releasing the heap unregisters the range and invokes the free callback with the same attribute word.
+     EXPECT(raw(heap, 2) == 0);
+     EXPECT(g_heap_hook.free_calls == 1);
+@@ -3332,6 +3363,8 @@
+ 
+     EXPECT(raw(device, 2) == 0 && real->refs == 0);
+     xs::set_descriptor_heap_allocator(nullptr, nullptr);
++    EXPECT(VirtualFree(title_slots, 0, MEM_RELEASE));
++    kMockHeapCpuStart = previous_start;
+     return 0;
+ }
+ 

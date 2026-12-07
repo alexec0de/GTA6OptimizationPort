@@ -1,0 +1,70 @@
+--- a/runtime/shims/d3d12_xs_device.cpp
++++ b/runtime/shims/d3d12_xs_device.cpp
+@@ -4004,6 +4004,26 @@
+     return true;
+ }
+ 
++// Retail 1.0.2.1 view creation can target the first free slot through either CPU handle.
++bool writing_free_view_head(std::uintptr_t destination, std::uintptr_t translated, std::uintptr_t caller,
++                            const char* operation, std::atomic<unsigned>& skipped) {
++    const auto pool = leonida::descriptor_first_slot::base.load(std::memory_order_relaxed);
++    if (!pool || (destination != pool && translated != pool)) return false;
++    void* frames[12]{};
++    const auto depth = CaptureStackBackTrace(0, 12, frames, nullptr);
++    if (std::find(frames, frames + depth, reinterpret_cast<void*>(caller)) == frames + depth) return false;
++    std::uint64_t head{};
++    SIZE_T got{};
++    if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<void*>(0x1475e74f0ull),
++                           &head, sizeof head, &got) || got != sizeof head || static_cast<std::uint32_t>(head) != 0)
++        return false;
++    const unsigned n = ++skipped;
++    if (n <= 4 || !(n & (n - 1)))
++        std::fprintf(stderr, "[rt] %s: kept free descriptor slot zero #%u, head tag %llu\n",
++                     operation, n, static_cast<unsigned long long>(head >> 32));
++    return true;
++}
++
+ void proxy_create_placed_view_x(DeviceProxy* self, bool unordered, std::uint64_t resource_words,
+                                 std::uint64_t view_words, std::uint64_t destination) {
+     const unsigned slot = unordered ? 71 : 70;
+@@ -4012,6 +4032,8 @@
+                                         : "CreateShaderResourceView of placed memory",
+                         resource_words, view_words, destination, 0, 0);
+     if (!destination) return;
++    static std::atomic<unsigned> skipped{0};
++    if (!unordered && writing_free_view_head(destination, destination, 0x144ecc821ull, "placed SRV", skipped)) return;
+     // LOCAL: whatever this call writes to the real slot is stored at the title's address too when it returns.
+     struct LocalWriteThrough {
+         DeviceProxy* self;
+@@ -4404,6 +4426,8 @@
+                       D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+     note_slot(17);
+     const auto target = translate_cpu_handle(self, dest);
++    static std::atomic<unsigned> skipped{0};
++    if (writing_free_view_head(dest.ptr, target.ptr, 0x14006de09ull, "standard CBV", skipped)) return;
+     if (!self->constant_view || !self->constant_view(self->real, desc, target))
+         self->real->CreateConstantBufferView(desc, target);
+     local_write_through(self, dest, 1);
+@@ -4412,14 +4436,20 @@
+ void proxy_create_srv(DeviceProxy* self, ID3D12Resource* resource, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
+                       D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+     note_slot(18);
+-    self->real->CreateShaderResourceView(resource, desc, translate_cpu_handle(self, dest));
++    const auto translated = translate_cpu_handle(self, dest);
++    static std::atomic<unsigned> skipped{0};
++    if (writing_free_view_head(dest.ptr, translated.ptr, 0x140164f01ull, "standard SRV", skipped)) return;
++    self->real->CreateShaderResourceView(resource, desc, translated);
+     local_write_through(self, dest, 1);
+ }
+ 
+ void proxy_create_uav(DeviceProxy* self, ID3D12Resource* resource, ID3D12Resource* counter,
+                       const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc, D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+     note_slot(19);
+-    self->real->CreateUnorderedAccessView(resource, counter, desc, translate_cpu_handle(self, dest));
++    const auto translated = translate_cpu_handle(self, dest);
++    static std::atomic<unsigned> skipped{0};
++    if (writing_free_view_head(dest.ptr, translated.ptr, 0x141647616ull, "standard UAV", skipped)) return;
++    self->real->CreateUnorderedAccessView(resource, counter, desc, translated);
+     local_write_through(self, dest, 1);
+ }
+ 

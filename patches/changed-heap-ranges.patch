@@ -60,12 +60,22 @@
      Vector<Job> jobs_;    // refresh() only, which DeviceState::shadow_mutex serializes
      Vector<Job> zeroed_;  // likewise
      DWORD protect_error_ = 0;  // a VirtualProtect refusal of this refresh(), logged after it
-@@ -3459,7 +3482,7 @@
+@@ -3459,7 +3482,17 @@
              return std::chrono::duration<double, std::milli>(b - a).count();
          };
          const auto t0 = clock::now();
 -        heap.copied += heap.pages->refresh();
 +        heap.copied += heap.pages->refresh(true, heap.resource_heap);
++        if (heap.bytes == leonida::descriptor_first_slot::pool_bytes && heap.resource_heap) {
++            std::uint32_t word;
++            std::memcpy(&word, heap.input, sizeof word);
++            if (word != heap.first_word) {
++                const unsigned n = ++heap.first_changes;
++                if (n <= 32 || (n & (n - 1)) == 0)
++                    std::fprintf(stderr, "[rt] descriptor slot zero refresh #%u: %08x -> %08x\n", n, heap.first_word, word);
++                heap.first_word = word;
++            }
++        }
          heap.pages->for_each_zeroed([&](std::size_t offset, std::size_t bytes) {
              std::memset(heap.copy + offset, 0, bytes);
              std::memset(heap.previous + offset, 0, bytes);

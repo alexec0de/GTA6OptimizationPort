@@ -1,0 +1,124 @@
+--- a/runtime/src/descriptor_table.h
++++ b/runtime/src/descriptor_table.h
+@@ -124,7 +124,7 @@
+ 
+     // Inserts or updates a key -> index mapping.
+     // If the key already exists in one of the 8 probe slots, its index is updated.
+-    // Try one bounded relocation before growing. Load never exceeds 50%.
++    // Try a bounded relocation chain before growing. Load never exceeds 50%.
+     bool insert(const std::uint32_t key[8], std::uint32_t index) {
+         insert_or_update(key, index);
+         return true;
+@@ -289,26 +289,41 @@
+ private:
+     void mark(std::uint32_t slot) { changed_slots_.push_back(slot); }
+ 
+-    // All eight slots for the incoming key are occupied. Try moving one resident
+-    // to the first empty slot beyond that window, within its own eight probes.
+-    // A later hole is farther from every resident, so failure here is final for a single move.
+-    // `moved_to` receives the hole the resident moved into, so the caller can mark that slot changed too.
++    // Find a short chain of legal probe positions before doubling a mostly empty table.
++    // Each queued slot holds a resident that can move if a hole is found downstream.
+     static int make_probe_slot(std::vector<DescriptorEntry>& entries, std::uint32_t hash, DescriptorHashKind kind,
+-                               std::uint32_t* moved_to = nullptr) {
++                               std::vector<std::uint32_t>* changes = nullptr) {
++        struct Step { std::uint32_t slot; int parent; };
++        std::array<Step, 64> steps;
+         const auto mask = static_cast<std::uint32_t>(entries.size() - 1);
+-        for (auto offset = kDescriptorProbes; offset < 2 * kDescriptorProbes - 1; ++offset) {
+-            const auto hole = (hash + offset) & mask;
+-            if (entries[hole].pad == kSlotOccupiedMarker) continue;
+-            for (auto k = kDescriptorProbes; k > 0; --k) {
+-                const auto slot = (hash + k - 1) & mask;
+-                const auto home = hash_descriptor_key(entries[slot].key, kind);
+-                if (((hole - home) & mask) < kDescriptorProbes) {
+-                    entries[hole] = entries[slot];
+-                    if (moved_to) *moved_to = hole;
+-                    return static_cast<int>(slot); // caller immediately overwrites the resident
++        int count = 0;
++        for (auto k = kDescriptorProbes; k > 0; --k)
++            steps[count++] = {(hash + k - 1) & mask, -1};
++        for (int i = 0; i < count; ++i) {
++            const auto home = hash_descriptor_key(entries[steps[i].slot].key, kind);
++            for (std::uint32_t k = 0; k < kDescriptorProbes; ++k) {
++                auto dest = (home + k) & mask;
++                if (entries[dest].pad != kSlotOccupiedMarker) {
++                    // Record every changed slot before touching the entries. The caller fills the final hole.
++                    if (changes) {
++                        auto position = dest;
++                        for (int j = i; j >= 0; j = steps[j].parent) {
++                            changes->push_back(position);
++                            position = steps[j].slot;
++                        }
++                        changes->push_back(position);
++                    }
++                    for (int j = i; j >= 0; j = steps[j].parent) {
++                        entries[dest] = entries[steps[j].slot];
++                        dest = steps[j].slot;
++                    }
++                    return static_cast<int>(dest);
+                 }
+-            }
+-            break;
++                if (count < static_cast<int>(steps.size()) &&
++                    std::none_of(steps.begin(), steps.begin() + count,
++                                 [dest](const Step& step) { return step.slot == dest; }))
++                    steps[count++] = {dest, i};
++            }
+         }
+         return -1;
+     }
+@@ -350,16 +365,14 @@
+                     throw std::length_error("Descriptor hash collision exceeds shader probe limit");
+             }
+             const bool relocate = empty_slot < 0;
+-            std::uint32_t moved_to = 0;
+-            if (relocate) empty_slot = make_probe_slot(entries_, h, hash_kind_, &moved_to);
++            if (relocate) empty_slot = make_probe_slot(entries_, h, hash_kind_, &changed_slots_);
+             if (empty_slot >= 0) {
+                 auto& entry = entries_[empty_slot];
+                 std::memcpy(entry.key, key, sizeof(entry.key));
+                 entry.index = index;
+                 entry.pad = kSlotOccupiedMarker;
+                 ++occupied_count_;
+-                if (relocate) mark(moved_to);
+-                mark(std::uint32_t(empty_slot));
++                if (!relocate) mark(std::uint32_t(empty_slot));
+                 return relocate ? InsertResult::added_with_relocation : InsertResult::added;
+             }
+ 
+--- a/runtime/test/descriptor_table_test.cpp
++++ b/runtime/test/descriptor_table_test.cpp
+@@ -464,6 +464,24 @@
+     return 0;
+ }
+ 
++int test_two_step_relocation() {
++    DescriptorTable table(64);
++    std::array<DescriptorKey, 16> keys{};
++    // Homes 60..2, then 3..10 fill 15 consecutive slots across the wrap.
++    // A second key with home 60 needs two moves to reach the hole at 11.
++    for (unsigned i = 0; i < keys.size(); ++i) {
++        const auto home = (60 + (i == 15 ? 0 : i)) & 63;
++        keys[i][0] = i + 1;
++        while ((hash_descriptor_key(keys[i]) & 63) != home) ++keys[i][7];
++        if (i == 15) table.take_changes();
++        EXPECT(table.insert(keys[i], i + 1));
++    }
++    const auto changes = table.take_changes();
++    EXPECT(table.capacity() == 64 && !changes.all && changes.slots.size() == 3);
++    for (unsigned i = 0; i < keys.size(); ++i) EXPECT(table.lookup(keys[i]) == i + 1);
++    return 0;
++}
++
+ // Shaders keep probing the GPU copy of the table while an erase is uploaded without waiting for idle
+ // (BindlessSet::flush_replaces_table), so an erase must leave every other key's slot exactly as it was.
+ int test_erase_moves_no_other_entry() {
+@@ -561,6 +579,7 @@
+     EXPECT(test_gpu_buffer_serialization() == 0);
+     EXPECT(test_change_tracking() == 0);
+     EXPECT(test_relocation_marks_both_slots() == 0);
++    EXPECT(test_two_step_relocation() == 0);
+     EXPECT(test_erase_moves_no_other_entry() == 0);
+     EXPECT(test_multithreaded_insert_and_lookup() == 0);
+     EXPECT(test_clear_resets_table() == 0);

@@ -1,0 +1,34 @@
+--- a/runtime/shims/d3d12_xs_device.cpp
++++ b/runtime/shims/d3d12_xs_device.cpp
+@@ -319,9 +319,28 @@
+         if (offset > (std::numeric_limits<SIZE_T>::max)() - it->real_start) return;
+         const SIZE_T real = it->real_start + offset;
+         // On Wine, VirtualQuery can report a live vkMapMemory span as MEM_FREE.
+-        if (real == custom.ptr || (!it->mapped && !local_accessible(real, bytes, false)) ||
+-            !local_accessible(custom.ptr, bytes, true)) return;
+-        std::memcpy(reinterpret_cast<void*>(custom.ptr), reinterpret_cast<const void*>(real), bytes);
++        if (real == custom.ptr || (!it->mapped && !local_accessible(real, bytes, false))) return;
++        void* const target = reinterpret_cast<void*>(custom.ptr);
++        if (!local_accessible(custom.ptr, bytes, true)) {
++            if (!local_accessible(custom.ptr, bytes, false)) return;
++            // A shadow tracker can temporarily protect writable title pages between submissions.
++            // Ask the tracker to lift its own watch and hold the pin until the descriptor is copied.
++            const auto pin = leonida::kernel_writes::begin_write(target, bytes, nullptr);
++            const bool writable = pin && local_accessible(custom.ptr, bytes, true);
++            if (writable) std::memmove(target, reinterpret_cast<const void*>(real), bytes);
++            leonida::kernel_writes::end_write(pin, false);
++            if (writable) {
++                leonida::descriptor_first_slot::note(custom.ptr, "watched mirror");
++                static std::atomic<unsigned> restored{0};
++                const unsigned n = ++restored;
++                if ((n & (n - 1)) == 0)
++                    std::fprintf(stderr, "[rt] descriptor mirror: restored watched write #%u at 0x%llx (%zu bytes)\n",
++                                 n, static_cast<unsigned long long>(custom.ptr), bytes);
++            }
++            return;
++        }
++        std::memmove(target, reinterpret_cast<const void*>(real), bytes);
++        leonida::descriptor_first_slot::note(custom.ptr, "mirror");
+         static std::atomic<bool> said{false};
+         if (!said.exchange(true))
+             std::fprintf(stderr, "[rt] d3d12_xs: local: descriptors written for a title-backed heap are also stored at the "

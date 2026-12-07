@@ -1,0 +1,54 @@
+--- a/runtime/shims/d3d12_xs_list_values.h
++++ b/runtime/shims/d3d12_xs_list_values.h
+@@ -226,17 +226,20 @@
+         std::uint64_t now = 0;
+         SIZE_T got = 0;
+         if (!ReadProcessMemory(GetCurrentProcess(), at, &now, bytes, &got) || got != bytes) return false;
+-        if (attempt && now == last) break;
++        if (attempt && now == last) {
++            value = now;
++            return true;
++        }
+         last = now;
+     }
+-    value = last;
+-    return true;
++    return false;
+ }
+ 
+-// Memory that cannot be read meets the wait: nothing could ever change it for the GPU either.
++// A remapped page can become readable during the wait. Keep its gate until comparison or timeout.
+ inline bool met_now(const Wait& wait) {
+     std::uint64_t value = 0;
+-    if (!read_value(wait.address, wait.wide, value)) return true;
++    if (wait.comparison < 2 || wait.comparison > 7) return true;
++    if (!read_value(wait.address, wait.wide, value)) return false;
+     return console_value_met(wait.comparison, value, wait.reference, wait.wide);
+ }
+ 
+--- a/runtime/test/xs_proxy_mock_test.cpp
++++ b/runtime/test/xs_proxy_mock_test.cpp
+@@ -4081,15 +4081,20 @@
+     EXPECT(stats.gates_timed_out == 1 && stats.waits_met_at_submit >= 1);
+     xs::set_list_value_wait_timeout_ms(5000);
+ 
+-    // 5. Memory the title's CPU writes opens a gate too (the pump looks at it while a gate is held).
++    // 5. A reserved wait address becomes readable, then the CPU writes the value that opens the gate.
++    auto* mapped_cell = static_cast<LONG64*>(VirtualAlloc(nullptr, 4096, MEM_RESERVE, PAGE_NOACCESS));
++    EXPECT(mapped_cell);
+     EXPECT(hr_of(raw(lv, 139, word(allocator), 0)) == S_OK);
+-    raw(lv, 74, word(&g_cells[7]), 5, 0, 1);  // wait64(address, >, 0)
++    raw(lv, 74, word(mapped_cell), 5, 0, 1);  // wait64(address, >, 0)
+     raw(lv, 14, 1, 1, 1);
+     EXPECT(hr_of(raw(lv, 9)) == S_OK);
+     EXPECT(submit(qb, lv) == 0);
+     EXPECT(!xs::list_values_idle(30) && fence_completed(b_gate) == 2);
+-    InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&g_cells[7]), 1);
++    EXPECT(VirtualAlloc(mapped_cell, 4096, MEM_COMMIT, PAGE_READWRITE) == mapped_cell);
++    EXPECT(!xs::list_values_idle(30));
++    InterlockedExchange64(mapped_cell, 1);
+     EXPECT(xs::list_values_idle(2000) && fence_completed(b_gate) == 3);
++    EXPECT(VirtualFree(mapped_cell, 0, MEM_RELEASE));
+ 
+     // 6. A wait after work cuts the list: the part so far closes, recording goes on in a spare list that starts
+     // with the state the title set, and the queue runs the first part, stands at the wait, then runs the second.

@@ -1,0 +1,197 @@
+--- a/runtime/src/vulkan_bindless.h
++++ b/runtime/src/vulkan_bindless.h
+@@ -107,6 +107,7 @@
+         VK_SAMPLE_COUNT_1_BIT, VK_SAMPLE_COUNT_1_BIT, VK_SAMPLE_COUNT_1_BIT};
+     // Descriptors in each binding, by binding number: bindless::bindings by default, or what size_bindings() chose.
+     std::array<std::uint32_t, bindless::binding_count> counts = bindless::default_counts();
++    bool mapped_table = false;
+ };
+ 
+ namespace bindless {
+@@ -640,7 +641,7 @@
+         std::size_t kept = 0;
+         for (auto& generation : retired_) {
+             if (generation.ticket <= completed) {
+-                if (spares_.size() < max_spares && generation.pool && generation.buffers.staging.mapped &&
++                if (spares_.size() < max_spares && generation.pool &&
+                     generation.buffers.table.size >= table_.size_bytes())
+                     spares_.push_back(generation);
+                 else
+@@ -937,13 +938,13 @@
+ 
+     // device_local: the table (DEVICE_LOCAL, else HOST_VISIBLE when the device has no such type or that heap is out
+     // of memory); otherwise the mapped staging buffer (HOST_VISIBLE | HOST_COHERENT).
+-    bool create(TableBuffer& out, std::size_t bytes, bool device_local) {
++    bool create(TableBuffer& out, std::size_t bytes, bool device_local, bool direct = false) {
+         constexpr VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+-        const char* what = device_local ? "table buffer" : "staging buffer";
++        const char* what = (device_local || direct) ? "table buffer" : "staging buffer";
+         VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+         info.size = bytes;
+         info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+-                     (device_local ? VK_BUFFER_USAGE_TRANSFER_DST_BIT : VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
++                     ((device_local || direct) ? VK_BUFFER_USAGE_TRANSFER_DST_BIT : VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+         TableBuffer made;
+         made.size = bytes;
+         share_across_queue_families(info, families_);
+@@ -956,23 +957,25 @@
+         vk_.vkGetBufferMemoryRequirements(device_, made.buffer, &requirements);
+         VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+         allocation.allocationSize = requirements.size;
+-        const auto allocate = [&](std::uint32_t type) {
+-            if (type == 0xffffffffu) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+-            allocation.memoryTypeIndex = type;
+-            const VkResult result = vk_.vkAllocateMemory(device_, &allocation, nullptr, &made.memory);
+-            if (result != VK_SUCCESS) made.memory = VK_NULL_HANDLE;
++        std::uint32_t remaining = requirements.memoryTypeBits;
++        const auto allocate = [&](VkMemoryPropertyFlags flags) {
++            VkResult result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
++            while (remaining) {
++                const auto type = memory_type(remaining, flags);
++                if (type == UINT32_MAX) break;
++                remaining &= ~(1u << type);
++                allocation.memoryTypeIndex = type;
++                result = vk_.vkAllocateMemory(device_, &allocation, nullptr, &made.memory);
++                if (result == VK_SUCCESS) return result;
++                made.memory = VK_NULL_HANDLE;
++                if (result != VK_ERROR_OUT_OF_DEVICE_MEMORY) break;
++            }
+             return result;
+         };
+-        const std::uint32_t local = device_local
+-                                        ? memory_type(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+-                                        : 0xffffffffu;
+-        VkResult result = device_local ? allocate(local) : allocate(memory_type(requirements.memoryTypeBits, host));
+-        if (result != VK_SUCCESS && device_local) {
+-            const std::uint32_t fallback = memory_type(requirements.memoryTypeBits, host);
+-            if (fallback != local) {
+-                result = allocate(fallback);
+-                if (result == VK_SUCCESS && local != 0xffffffffu) ++table_host_fallbacks_;
+-            }
++        VkResult result = allocate(device_local ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT : host);
++        if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY && device_local) {
++            result = allocate(host);
++            if (result == VK_SUCCESS) ++table_host_fallbacks_;
+         }
+         if (result == VK_SUCCESS) {
+             made.device_local = (memory_.memoryTypes[allocation.memoryTypeIndex].propertyFlags &
+@@ -1014,7 +1017,7 @@
+         std::size_t kept = 0;
+         bool found = false;
+         for (Generation& spare : spares_) {
+-            if (spare.buffers.table.size < bytes || spare.buffers.staging.size < bytes) {
++            if (spare.buffers.table.size < bytes) {
+                 destroy(spare);
+                 continue;
+             }
+@@ -1031,18 +1034,24 @@
+         spares_.resize(kept);
+         if (found) return true;
+         TableBuffers made;
+-        if (!create(made.table, bytes, true) || !create(made.staging, bytes, false) || !make_set(pool, set)) {
++        if (!make_table_buffers(made, bytes) || !make_set(pool, set)) {
+             destroy(made);
+             return false;
+         }
+         buffers = made;
+         return true;
++    }
++
++    bool make_table_buffers(TableBuffers& made, std::size_t bytes) {
++        // Fresh generations have no GPU readers. Write their coherent storage buffer directly.
++        if (features_.mapped_table && create(made.table, bytes, false, true)) return true;
++        return create(made.table, bytes, true) && create(made.staging, bytes, false);
+     }
+ 
+     bool create_table_buffers() {
+         const std::size_t bytes = table_.size_bytes();
+         TableBuffers made;
+-        if (!create(made.table, bytes, true) || !create(made.staging, bytes, false)) {
++        if (!make_table_buffers(made, bytes)) {
+             destroy(made);
+             return false;
+         }
+@@ -1087,8 +1096,7 @@
+         const bool fresh = replace || !table_uploaded_;
+         const auto upload_all = [&]() {
+             if (fresh) {
+-                table_.write_to_buffer(table_buffers_.staging.mapped);
+-                copy_table_range(command_buffer, 0, bytes);
++                write_full_table(command_buffer, bytes);
+             } else {
+                 const std::vector<std::uint32_t> words = table_.build_gpu_buffer();
+                 update_table_range(command_buffer, 0, words.data(), bytes);
+@@ -1131,12 +1139,11 @@
+     // once every submission that could read the current table is done (flush()). False when the table outgrew them.
+     bool rewrite_table_in_place(VkCommandBuffer command_buffer) {
+         const std::size_t bytes = table_.size_bytes();
+-        if (bytes > table_buffers_.table.size || bytes > table_buffers_.staging.size || !table_buffers_.staging.mapped)
++        if (bytes > table_buffers_.table.size)
+             return false;
+         table_.take_changes();  // all of it goes
+         // Nothing still runs that copies from the staging buffer or reads the table.
+-        table_.write_to_buffer(table_buffers_.staging.mapped);
+-        copy_table_range(command_buffer, 0, bytes);
++        write_full_table(command_buffer, bytes);
+         record_table_barrier(command_buffer);
+         upload_in_flight_ = true;
+         table_dirty_ = existing_entries_changed_ = false;
+@@ -1158,21 +1165,27 @@
+         }
+     }
+ 
+-    void copy_table_range(VkCommandBuffer command_buffer, VkDeviceSize offset, VkDeviceSize size) const {
+-        const VkBufferCopy region{offset, offset, size};
++    void write_full_table(VkCommandBuffer command_buffer, VkDeviceSize size) {
++        if (table_buffers_.table.mapped) {
++            table_.write_to_buffer(table_buffers_.table.mapped);
++            return;
++        }
++        table_.write_to_buffer(table_buffers_.staging.mapped);
++        const VkBufferCopy region{0, 0, size};
+         vk_.vkCmdCopyBuffer(command_buffer, table_buffers_.staging.buffer, table_buffers_.table.buffer, 1, &region);
+     }
+ 
+     void record_table_barrier(VkCommandBuffer command_buffer) const {
+         VkBufferMemoryBarrier barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+-        barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
++        barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | (table_buffers_.table.mapped ? VK_ACCESS_HOST_WRITE_BIT : 0);
+         barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+         barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+         barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+         barrier.buffer = table_buffers_.table.buffer;
+         barrier.offset = 0;
+         barrier.size = VK_WHOLE_SIZE;
+-        vk_.vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0,
++        vk_.vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT |
++                                 (table_buffers_.table.mapped ? VK_PIPELINE_STAGE_HOST_BIT : 0), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0,
+                                  nullptr, 1, &barrier, 0, nullptr);
+     }
+ 
+--- a/runtime/shims/d3d12_vulkan_device.cpp
++++ b/runtime/shims/d3d12_vulkan_device.cpp
+@@ -11604,6 +11604,8 @@
+                                  "sampler heap (%u of %u besides the fallback): its limits or "
+                                  "vkGetDescriptorSetLayoutSupport allow no more\n",
+                          features.counts[b::sampler_binding] - 1, unsigned(D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE));
++        const char* mapped_table = std::getenv("GTA6_MAPPED_DESCRIPTOR_TABLE");
++        features.mapped_table = mapped_table && std::strcmp(mapped_table, "1") == 0;
+         state_.bindless = std::make_unique<leonida::BindlessSet>(get_device, state_.info.device, state_.memory, features,
+                                                                  descriptor_hash, state_.families);
+         if (!state_.bindless->ok() || !state_.context->vk.vkCreateSampler) {
+--- a/runtime/test/vk_bindless_grow_test.cpp
++++ b/runtime/test/vk_bindless_grow_test.cpp
+@@ -289,11 +289,12 @@
+         EXPECT(set.free_images(ImageDimension::dim_2d) == initial_free);
+         set.release_retired();
+     }
+-    {
++    for (bool mapped : {false, true}) {
+         // 5. A first flush under full memory (review of #64): no table ever reached the GPU, so there is nothing to
+         // keep. Degrading would leave shaders reading uninitialised buffers (word 0 is the probe mask): the flush
+         // refuses instead, and succeeds once memory is back.
+         BindlessFeatures features;
++        features.mapped_table = mapped;
+         features.update_after_bind = true;
+         features.partially_bound = device.partially_bound;
+         BindlessSet set(get_proc, device.device, g_memory, features);

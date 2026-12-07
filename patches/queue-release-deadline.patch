@@ -1,0 +1,65 @@
+--- a/runtime/shims/d3d12_xs_list_values.h
++++ b/runtime/shims/d3d12_xs_list_values.h
+@@ -249,6 +249,8 @@
+ struct QueueValues {
+     ID3D12Fence* gate = nullptr;     // the queue waits on it at an unmet wait; the releaser signals it
+     ID3D12Fence* written = nullptr;  // the queue signals it behind a group of parts that write
++    // A gate removed from the pump can still be queued for release or inside its fence Signal.
++    std::atomic<bool> release_pending{false};
+     std::uint64_t gate_value = 0;
+     std::uint64_t written_value = 0;
+     std::uint64_t last_gpu_stamp = 0;  // the pump's only: the last GPU timestamp landed for this queue
+@@ -661,6 +663,7 @@
+         const auto started = Clock::now();
+         if (release.action) release.action();
+         release.queue->gate->Signal(release.value);
++        release.queue->release_pending.store(false, std::memory_order_release);
+         const auto us = static_cast<std::uint64_t>(
+             std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - started).count());
+         Counters& c = counters();
+@@ -741,7 +744,8 @@
+         const auto now = Clock::now();
+         for (auto it = gates_.begin(); it != gates_.end();) {
+             const QueueValues* queue = it->queue.get();
+-            if (std::find(blocked.begin(), blocked.end(), queue) != blocked.end()) {
++            if ((!force && queue->release_pending.load(std::memory_order_acquire)) ||
++                std::find(blocked.begin(), blocked.end(), queue) != blocked.end()) {
+                 ++it;
+                 continue;
+             }
+@@ -756,6 +760,7 @@
+                 if (open) note_outcome(*it, met || force);
+             }
+             if (open) {
++                if (!force) it->queue->release_pending.store(true, std::memory_order_release);
+                 opening.push_back({std::move(it->queue), it->value, std::move(it->action)});
+                 it = gates_.erase(it);
+             } else {
+--- a/runtime/test/xs_proxy_mock_test.cpp
++++ b/runtime/test/xs_proxy_mock_test.cpp
+@@ -167,7 +167,10 @@
+     return value;
+ }
+ 
++std::atomic<Mock*> slow_signal_fence{nullptr};
++
+ void fence_signal(Mock* m, std::uint64_t value) {
++    if (value == 1 && slow_signal_fence.load() == m) Sleep(150);
+     AcquireSRWLockExclusive(&m->lock);
+     m->completed = value;
+     if (m->armed_event && value >= m->armed_value) {
+@@ -4482,9 +4485,13 @@
+     EXPECT(hold_on(qc, 15, 1));
+     Sleep(150);
+     EXPECT(fence_completed(c_gate) == 0 && xs::list_value_stats().gates_timed_out == timed_out_before);
++    slow_signal_fence.store(c_gate);
++    started = Clock::now();
+     fence_signal(c_written, 1);
+-    EXPECT(!xs::list_values_idle(40) && fence_completed(c_gate) == 1);
++    EXPECT(!xs::list_values_idle(40) && fence_completed(c_gate) == 0);
+     EXPECT(xs::list_values_idle(3000) && fence_completed(c_gate) == 2);
++    slow_signal_fence.store(nullptr);
++    EXPECT(ms_since(started) >= 240);  // 150 ms in Signal, then the second gate's 100 ms timeout
+     EXPECT(xs::list_value_stats().gates_timed_out == timed_out_before + 1);
+     EXPECT(g_page_mapping.count == 1 && g_page_mapping.batches != remap && g_page_mapping.pool == 0x7000000000 &&
+            g_page_mapping.pages == 16 && g_page_mapping.first_destination == 0x9000000000 &&

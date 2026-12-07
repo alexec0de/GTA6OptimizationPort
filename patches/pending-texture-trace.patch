@@ -1,0 +1,41 @@
+--- a/runtime/shims/d3d12_vulkan_device.cpp
++++ b/runtime/shims/d3d12_vulkan_device.cpp
+@@ -12809,6 +12809,21 @@
+         entry->memory.check(0, check_pages_before_read(),
+                             [&] { return probe_title_memory(entry->cpu, span, false); });
+         title_stats_.unreadable += entry->memory.pending();
++        if (entry->memory.pending()) {
++            static std::atomic<unsigned> pending_samples{0};
++            const auto sample = pending_samples.fetch_add(1, std::memory_order_relaxed) + 1;
++            if (sample <= 8 || (sample & (sample - 1)) == 0) {
++                MEMORY_BASIC_INFORMATION info{};
++                std::uintptr_t at = 0;
++                const bool readable = leonida::texture_memory_readable(entry->cpu, span, nullptr, &at);
++                VirtualQuery(reinterpret_cast<const void*>(at), &info, sizeof(info));
++                std::fprintf(stderr, "[rt] slot-70 pending texture #%u: gpu 0x%llx cpu 0x%llx span %llu "
++                             "format %u layout 0x%x reprobe readable %d offset 0x%llx region state 0x%lx protect 0x%lx size %zu\n",
++                             sample, address, static_cast<unsigned long long>(entry->cpu), span,
++                             unsigned(d.format), unsigned(d.layout), int(readable), static_cast<unsigned long long>(at - entry->cpu),
++                             info.State, info.Protect, info.RegionSize);
++            }
++        }
+         // The image takes the view's format too when the element is the same size (five-star-recomp does the same);
+         // views in other formats of the same description add theirs (place_title_view).
+         const auto add = [&](DXGI_FORMAT f) {
+--- a/runtime/src/title_texture_memory.h
++++ b/runtime/src/title_texture_memory.h
+@@ -32,10 +32,13 @@
+ using TexturePageCommitter = bool (*)(const void*, std::size_t);
+ 
+ // Check the whole footprint. A committed first page says nothing about a streamed mip farther on.
+-inline bool texture_memory_readable(std::uintptr_t base, std::uint64_t size, TexturePageCommitter commit = nullptr) {
++inline bool texture_memory_readable(std::uintptr_t base, std::uint64_t size, TexturePageCommitter commit = nullptr,
++                                    std::uintptr_t* probe_address = nullptr) {
++    if (probe_address) *probe_address = base;
+     if (!base || !size || size > (std::numeric_limits<std::uintptr_t>::max)() - base) return false;
+     const auto end = base + size;
+     for (auto at = base; at < end;) {
++        if (probe_address) *probe_address = at;
+         MEMORY_BASIC_INFORMATION region{};
+         const auto* address = reinterpret_cast<const void*>(at);
+         if (!VirtualQuery(address, &region, sizeof(region))) return false;
