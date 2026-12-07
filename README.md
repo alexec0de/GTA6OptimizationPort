@@ -23,13 +23,14 @@
 
 ## Сборка на Windows
 
+> [!WARNING]
+> **Сборка из свежего клона заблокирована на этапе загрузки Leonida.** GitHub ограничил доступ к исходному репозиторию по запросу DMCA. Основной репозиторий хранит патчи и ссылку на коммит `be2f4026`. Для сборки нужна рабочая копия, в которой уже есть исходники этой версии в `vendor/leonida`. [Уведомление GitHub от 3 декабря 2026 года](https://github.com/github/dmca/blob/master/2026/12/2026-12-03-take-two-4.md)
+
 Понадобятся Git, Visual Studio 2022 с инструментами C++ x64 и CMake, Windows SDK 10.0.26100 или новее и Python 3.11+. Для перевода шейдеров нужны `llvm-mc` с поддержкой AMDGPU, `spirv-as` и `spirv-val`. Добавьте их в `PATH` или поместите в `.build\shader-tools`.
 
-В PowerShell выполните команды ниже. В переменной `GTA6_GAME_DIR` укажите собственную папку с файлами `MicrosoftGame.Config` и `game_scarlett_master.exe`.
+Откройте PowerShell в корне существующей рабочей копии. В переменной `GTA6_GAME_DIR` укажите собственную папку с файлами `MicrosoftGame.Config` и `game_scarlett_master.exe`.
 
 ```powershell
-git clone --recurse-submodules https://github.com/alexec0de/GTA6OptimizationPort.git
-cd GTA6OptimizationPort
 $env:GTA6_GAME_DIR = 'D:\Games\GTA6'
 .\Build.cmd
 python -I tools\prepare_frontend.py --software
